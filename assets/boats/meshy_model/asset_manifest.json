@@ -1,0 +1,66 @@
+{
+  "name": "Meshy 80s Offshore Speedboat",
+  "visualModel": "boat_visual.glb",
+  "visualModel80s": "boat_visual_80s.glb",
+  "prototypeVisualMesh": "boat_visual_lod.bvm",
+  "prototypeVisualMesh80s": "boat_visual_80s_lod.bvm",
+  "d3d11TexturedVisualMesh80s": "boat_visual_80s_textured.btm",
+  "d3d11Texture80s": "boat_visual_80s_texture.ppm",
+  "liverySprite": "boat_livery_topdown.sprite",
+  "physicsHull": "boat_physics_hull.obj",
+  "units": "meters",
+  "engineAxes": {
+    "forward": "+Z",
+    "right": "+X",
+    "up": "+Y"
+  },
+  "visualModelNotes": {
+    "format": "glTF 2.0 binary GLB",
+    "sourceFiles": [
+      "boat_visual.glb",
+      "boat_visual_source.obj",
+      "boat_visual_source.blend"
+    ],
+    "meshCount": 1,
+    "materialCount": 1,
+    "textureCount": 1,
+    "triangleCount": 222142,
+    "sourceBounds": {
+      "min": [-1.0, -0.146892, -0.319519],
+      "max": [1.0, 0.146892, 0.319519]
+    }
+  },
+  "prototypeVisualMeshNotes": {
+    "format": "BoatVisualMesh v1 ASCII",
+    "vertexCount": 7321,
+    "triangleCount": 15392,
+    "source": "clustered geometry and texture colors extracted from the high-detail boat_visual.glb for the prototype renderer",
+    "sourceForwardAxis": "-X",
+    "forwardSign": -1,
+    "bowTaper": 0.18
+  },
+  "d3d11TexturedVisualMeshNotes": {
+    "format": "BoatTexturedMesh v1 ASCII + PPM texture",
+    "vertexCount": 138254,
+    "triangleCount": 222142,
+    "source": "full GLB visual mesh with positions, normals, UVs, and extracted embedded texture for CustomOceanDrivingViewD3D11",
+    "sourceForwardAxis": "-X",
+    "forwardSign": -1,
+    "bowTaper": 0.18
+  },
+  "liverySpriteNotes": {
+    "format": "BSR1 raw RGBA",
+    "topDownWidth": 512,
+    "topDownHeight": 256,
+    "source": "orthographic GLB render baked for the Win32 software prototype and projected onto boat-space geometry"
+  },
+  "physicsHullNotes": {
+    "triangleCount": 206,
+    "lengthMeters": 14.33,
+    "beamMeters": 2.85,
+    "sourceForwardAxis": "-X",
+    "sourceUpAxis": "+Y",
+    "sourceRightAxis": "+Z",
+    "forwardSign": -1
+  }
+}

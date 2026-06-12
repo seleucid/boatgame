@@ -1,0 +1,14 @@
+build/
+build-waveworks/
+CMakeFiles/
+CMakeCache.txt
+.vs/
+.sixth/
+artifacts/
+__pycache__/
+*.pyc
+*.user
+*.suo
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
