@@ -44,9 +44,12 @@ constexpr int kInitialWidth = 1600;
 constexpr int kInitialHeight = 900;
 constexpr int kOceanGrid = 384;
 constexpr int kOceanNormalMapSize = 256;
+constexpr int kSandDetailMapSize = 512;
 constexpr int kRouteMapSize = 512;
-constexpr int kTerrainGrid = 161;
+constexpr int kTerrainGrid = 513;
+constexpr int kSurfDomainGrid = 1537;
 constexpr int kMangroveRouteStep = 2;
+bool kRenderIslandVegetation = true;
 constexpr int kMaxGpuOceanComponents = 48;
 constexpr float kPhysicsDt = 1.0f / 120.0f;
 constexpr float kTwoPi = 2.0f * Pi;
@@ -59,14 +62,39 @@ constexpr float kOceanFogEndMeters = 2250.0f;
 constexpr float kOceanDetailFadeStartMeters = 180.0f;
 constexpr float kOceanDetailFadeEndMeters = 520.0f;
 constexpr std::uint32_t kMaxBoatVertices = 250000u;
-constexpr std::uint32_t kMaxSprayVertices = 4096u;
+constexpr std::uint32_t kMaxSprayVertices = 32768u;
 constexpr char kWindowClassName[] = "ColaCowboy2CustomOceanD3D11";
+constexpr char kCoastLookDevTag[] = "CoastLD3";
 
 struct Vertex {
     float px, py, pz;
     float nx, ny, nz;
     float r, g, b, a;
     float u, v;
+};
+
+struct RenderedHullContact {
+    float aft = 0.0f;
+    float mid = 0.0f;
+    float fore = 0.0f;
+    float total = 0.0f;
+};
+
+struct RouteLandSurfaceSample {
+    bool valid = false;
+    float groundY = -kRouteDeepDepthMeters;
+    float terrainHeightRelativeToSeaMeters = -kRouteDeepDepthMeters;
+    float signedShoreDistanceMeters = -10000.0f;
+    float friction = 0.18f;
+    Vec3 normal = Vec3::Up();
+};
+
+struct RouteContactPoint {
+    Vec3 point = Vec3::Zero();
+    Vec3 normal = Vec3::Up();
+    float penetration = 0.0f;
+    float friction = 0.18f;
+    float dryLand = 0.0f;
 };
 
 struct MangroveInstance {
@@ -102,6 +130,8 @@ struct OceanConstants {
     XMFLOAT4 routeOriginInvSize{};
     XMFLOAT4 routeParams{};
     XMFLOAT4 fogParams{};
+    XMFLOAT4 visualDebugParams{};
+    XMFLOAT4 nearShoreParams{};
     XMFLOAT4 waveDirAmp[kMaxGpuOceanComponents]{};
     XMFLOAT4 wavePhaseOmegaSteepCrest[kMaxGpuOceanComponents]{};
 };
@@ -114,17 +144,30 @@ struct MinimapConstants {
 };
 
 struct RouteSampleCpu {
-    float depthMeters = kRouteDeepDepthMeters;
-    float landMask = 0.0f;
-    float material = 0.0f;
-    float shore = 0.0f;
+    float terrainHeightRelativeToSeaMeters = -kRouteDeepDepthMeters;
+    float signedShoreDistanceMeters = -10000.0f;
+    float materialBlend = 0.0f;
+    float foamWetnessMask = 0.0f;
+    float derivedWaterDepthMeters = kRouteDeepDepthMeters;
     bool valid = false;
 };
+
+// FEATURE: RouteMap/DataContract
+// DATA: R=terrainHeightRelativeToSeaMeters, G=signedShoreDistanceMeters,
+// DATA: B=materialBlend, A=foamWetnessMask.
+inline float RouteTerrainHeightRelativeToSeaMeters(const XMFLOAT4& raw) { return raw.x; }
+inline float RouteSignedShoreDistanceMeters(const XMFLOAT4& raw) { return raw.y; }
+inline float RouteMaterialBlend(const XMFLOAT4& raw) { return raw.z; }
+inline float RouteFoamWetnessMask(const XMFLOAT4& raw) { return raw.w; }
+inline float RouteDerivedWaterDepthMeters(const XMFLOAT4& raw) {
+    return std::max(-RouteTerrainHeightRelativeToSeaMeters(raw), 0.0f);
+}
 
 enum class CameraMode {
     WakeInspect,
     SideInspect,
     Chase,
+    CoastInspect,
 };
 
 struct VisualVertex {
@@ -170,15 +213,15 @@ SceneLighting MakeSceneLighting(CustomOceanPreset preset) {
     SceneLighting lighting;
     switch (preset) {
     case CustomOceanPreset::MiamiModerate:
-        lighting.sunDirection = NormalizeOr(Vec3(0.50f, 0.20f, 0.80f), Vec3::Up());
-        lighting.sunIntensity = 1.55f;
-        lighting.sunColor = Vec3(1.0f, 0.58f, 0.22f);
-        lighting.specularIntensity = 22.0f;
-        lighting.ambientColor = Vec3(0.16f, 0.13f, 0.20f);
-        lighting.skyHorizonColor = Vec3(1.0f, 0.48f, 0.16f);
-        lighting.skyZenithColor = Vec3(0.07f, 0.04f, 0.20f);
-        lighting.subsurfaceColor = Vec3(0.03f, 0.82f, 0.58f);
-        lighting.subsurfaceStrength = 0.34f;
+        lighting.sunDirection = NormalizeOr(Vec3(-0.24f, 0.82f, 0.52f), Vec3::Up());
+        lighting.sunIntensity = 1.34f;
+        lighting.sunColor = Vec3(1.0f, 0.985f, 0.925f);
+        lighting.specularIntensity = 20.0f;
+        lighting.ambientColor = Vec3(0.23f, 0.31f, 0.36f);
+        lighting.skyHorizonColor = Vec3(0.70f, 0.90f, 0.96f);
+        lighting.skyZenithColor = Vec3(0.10f, 0.42f, 0.82f);
+        lighting.subsurfaceColor = Vec3(0.04f, 0.88f, 0.78f);
+        lighting.subsurfaceStrength = 0.30f;
         break;
 
     case CustomOceanPreset::DeepOcean:
@@ -205,6 +248,7 @@ SceneLighting MakeSceneLighting(CustomOceanPreset preset) {
         lighting.subsurfaceStrength = 0.18f;
         break;
 
+    case CustomOceanPreset::Still:
     case CustomOceanPreset::Calm:
     default:
         lighting.sunDirection = NormalizeOr(Vec3(-0.30f, 0.74f, 0.48f), Vec3::Up());
@@ -531,6 +575,59 @@ float Hash01(std::uint32_t x, std::uint32_t y, std::uint32_t salt) {
         static_cast<float>(0x01000000u);
 }
 
+float WrappedAngleDistance(float a, float b) {
+    float d = std::fmod(a - b + Pi, kTwoPi);
+    if (d < 0.0f) {
+        d += kTwoPi;
+    }
+    return std::abs(d - Pi);
+}
+
+float AngularLobe(float angle, float center, float halfWidth, float feather) {
+    return 1.0f - SmoothStep(halfWidth, halfWidth + feather, WrappedAngleDistance(angle, center));
+}
+
+Vec3 InverseInertiaWorld(
+    const Quat& orientation,
+    const Vec3& inertiaLocal,
+    const Vec3& angularImpulseWorld) {
+    const Vec3 local = orientation.Conjugate().Rotate(angularImpulseWorld);
+    const Vec3 divided(
+        inertiaLocal.x > 1.0e-4f ? local.x / inertiaLocal.x : 0.0f,
+        inertiaLocal.y > 1.0e-4f ? local.y / inertiaLocal.y : 0.0f,
+        inertiaLocal.z > 1.0e-4f ? local.z / inertiaLocal.z : 0.0f);
+    return orientation.Rotate(divided);
+}
+
+float ContactEffectiveMassDenominator(
+    const RigidBodyState& body,
+    const SimpleBoatSimulatorConfig& config,
+    const Vec3& centerOfMassWorld,
+    const Vec3& pointWorld,
+    const Vec3& direction) {
+    const float invMass = 1.0f / std::max(body.mass, 1.0f);
+    const Vec3 r = pointWorld - centerOfMassWorld;
+    const Vec3 angular = InverseInertiaWorld(
+        body.orientation,
+        config.inertiaLocal,
+        Cross(r, direction));
+    return std::max(invMass + Dot(Cross(angular, r), direction), invMass);
+}
+
+void ApplyImpulseAtPoint(
+    RigidBodyState& body,
+    const SimpleBoatSimulatorConfig& config,
+    const Vec3& centerOfMassWorld,
+    const Vec3& pointWorld,
+    const Vec3& impulseWorld) {
+    const float invMass = 1.0f / std::max(body.mass, 1.0f);
+    body.linearVelocity += impulseWorld * invMass;
+    body.angularVelocity += InverseInertiaWorld(
+        body.orientation,
+        config.inertiaLocal,
+        Cross(pointWorld - centerOfMassWorld, impulseWorld));
+}
+
 void AppendQuad(
     std::vector<Vertex>& vertices,
     std::vector<std::uint32_t>& indices,
@@ -670,7 +767,7 @@ void BuildMangroveCanopyMesh(std::vector<Vertex>& vertices, std::vector<std::uin
 const std::string& SharedShaderSource() {
     static const std::string source = [] {
         std::string shader;
-        shader.reserve(32768);
+        shader.reserve(131072);
         shader += R"(
 #pragma pack_matrix(row_major)
 
@@ -704,6 +801,10 @@ cbuffer OceanConstants : register(b1)
     float4 g_routeOriginInvSize;
     float4 g_routeParams;
     float4 g_oceanFogParams;
+    float4 g_oceanVisualDebugParams;
+    // x=angular frequency, y=Stockdon horizontal R2 reach,
+    // z=deep-water wavelength, w=offshore significant height.
+    float4 g_nearShoreParams;
     float4 g_waveDirAmp[48];
     float4 g_wavePhaseOmegaSteepCrest[48];
 };
@@ -722,9 +823,35 @@ Texture2D g_hdrSceneTexture : register(t2);
 Texture2D g_boatTexture : register(t3);
 Texture2D<float> g_opaqueDepthTexture : register(t4);
 Texture2D g_routeTexture : register(t5);
+Texture2D g_sandDetailTexture : register(t6);
 SamplerState g_wakeSampler : register(s0);
 SamplerState g_oceanSampler : register(s1);
 SamplerState g_routeSampler : register(s2);
+
+float RouteTerrainHeightRelativeToSeaMeters(float4 raw) { return raw.r; }
+float RouteSignedShoreDistanceMeters(float4 raw) { return raw.g; }
+float RouteMaterialBlend(float4 raw) { return raw.b; }
+float RouteFoamWetnessMask(float4 raw) { return raw.a; }
+float RouteDerivedWaterDepthMeters(float4 raw) { return max(-RouteTerrainHeightRelativeToSeaMeters(raw), 0.0); }
+float RouteDryLandMask(float4 raw)
+{
+    return smoothstep(0.02, 0.18, RouteTerrainHeightRelativeToSeaMeters(raw));
+}
+
+// FEATURE: Coastline/StationarySurfDomain
+// Centralized surf-domain constants. Keep these as tunable LookDev knobs and
+// do not replace them with camera-relative or boat-relative phase math.
+static const float kSurfDomainDepthEnter = 0.06;
+static const float kSurfDomainDepthFull = 0.28;
+static const float kSurfDomainDepthFadeStart = 15.0;
+static const float kSurfDomainDepthFadeEnd = 22.0;
+static const float kSurfDomainSdfOffshoreEnter = -260.0;
+static const float kSurfDomainSdfOffshoreFull = -190.0;
+static const float kSurfDomainSdfLandFadeStart = 1.50;
+static const float kSurfDomainSdfLandFadeEnd = 7.50;
+static const float kSurfFoamPhaseToCycles = 0.159154943;
+static const float kSurfFoamShoreUvScale = 0.075;
+static const float kSurfFoamAdvectionPhaseRatio = 0.72;
 
 struct VSInput
 {
@@ -759,6 +886,8 @@ struct VSOutput
     float crestCue : TEXCOORD6;
     float troughCue : TEXCOORD7;
     float breakerCue : TEXCOORD8;
+    float aeration : TEXCOORD9;
+    float surfDomain : TEXCOORD10;
 };
 
 struct PostOutput
@@ -780,6 +909,8 @@ VSOutput VSBoat(VSInput input)
     output.crestCue = 0.0;
     output.troughCue = 0.0;
     output.breakerCue = 0.0;
+    output.aeration = 0.0;
+    output.surfDomain = 0.0;
     return output;
 }
 
@@ -796,6 +927,8 @@ VSOutput VSTerrain(VSInput input)
     output.crestCue = 0.0;
     output.troughCue = 0.0;
     output.breakerCue = 0.0;
+    output.aeration = 0.0;
+    output.surfDomain = 0.0;
     return output;
 }
 
@@ -820,6 +953,8 @@ VSOutput VSMangrove(MangroveVSInput input)
     output.crestCue = 0.0;
     output.troughCue = 0.0;
     output.breakerCue = 0.0;
+    output.aeration = 0.0;
+    output.surfDomain = 0.0;
     return output;
 }
 
@@ -848,6 +983,8 @@ float ValueNoise(float2 value)
     const float d = Hash21(cell + float2(1.0, 1.0));
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
+)";
+        shader += R"(
 
 float3 AcesFilm(float3 color)
 {
@@ -899,20 +1036,485 @@ float3 ResolveSceneAntiAlias(float2 uv, float2 texel)
     return lerp(lerp(center, resolved, aliasWeight), verticalLensResolve, waterResolve * 0.38);
 }
 
+float3 FresnelSchlick(float cosTheta, float3 f0);
+float GgxDistribution(float nDotH, float roughness);
+float GgxGeometrySmith(float nDotV, float nDotL, float roughness);
+float3 AnalyticalSky(float3 direction);
+
+struct TerrainRouteData
+{
+    float valid;
+    float2 uv;
+    float4 route;
+    float terrainHeight;
+    float shoreDistance;
+    float materialBlend;
+    float wetnessMask;
+    float2 heightGradient;
+    float2 sdfGradient;
+};
+
+struct SandDetailData
+{
+    float2 slope;
+    float grain;
+    float roughnessNoise;
+    float flecks;
+};
+
+TerrainRouteData SampleTerrainRouteData(float3 worldPosition)
+{
+    TerrainRouteData data;
+    data.valid = 0.0;
+    data.uv = (worldPosition.xz - g_routeOriginInvSize.xy) * g_routeOriginInvSize.zw + 0.5;
+    data.route = float4(worldPosition.y - g_oceanProfile.x, 1000.0, 0.85, 0.0);
+    data.terrainHeight = worldPosition.y - g_oceanProfile.x;
+    data.shoreDistance = 1000.0;
+    data.materialBlend = 0.85;
+    data.wetnessMask = 0.0;
+    data.heightGradient = 0.0;
+    data.sdfGradient = float2(0.0, 1.0);
+
+    const bool inRoute =
+        g_routeParams.z > 0.5 &&
+        all(data.uv >= 0.0) &&
+        all(data.uv <= 1.0);
+    if (!inRoute) {
+        return data;
+    }
+
+    const float sampleMeters = max(max(g_routeParams.x, g_routeParams.y) * 0.001953125, 3.5);
+    const float2 uvStep = g_routeOriginInvSize.zw * sampleMeters;
+    const float4 center = g_routeTexture.SampleLevel(g_routeSampler, data.uv, 0.0);
+    const float4 east = g_routeTexture.SampleLevel(g_routeSampler, saturate(data.uv + float2(uvStep.x, 0.0)), 0.0);
+    const float4 west = g_routeTexture.SampleLevel(g_routeSampler, saturate(data.uv - float2(uvStep.x, 0.0)), 0.0);
+    const float4 north = g_routeTexture.SampleLevel(g_routeSampler, saturate(data.uv + float2(0.0, uvStep.y)), 0.0);
+    const float4 south = g_routeTexture.SampleLevel(g_routeSampler, saturate(data.uv - float2(0.0, uvStep.y)), 0.0);
+    const float invSpan = 1.0 / max(sampleMeters * 2.0, 0.001);
+
+    data.valid = 1.0;
+    data.route = center;
+    data.terrainHeight = RouteTerrainHeightRelativeToSeaMeters(center);
+    data.shoreDistance = RouteSignedShoreDistanceMeters(center);
+    data.materialBlend = RouteMaterialBlend(center);
+    data.wetnessMask = RouteFoamWetnessMask(center);
+    data.heightGradient = float2(
+        RouteTerrainHeightRelativeToSeaMeters(east) - RouteTerrainHeightRelativeToSeaMeters(west),
+        RouteTerrainHeightRelativeToSeaMeters(north) - RouteTerrainHeightRelativeToSeaMeters(south)) * invSpan;
+    data.sdfGradient = float2(
+        RouteSignedShoreDistanceMeters(east) - RouteSignedShoreDistanceMeters(west),
+        RouteSignedShoreDistanceMeters(north) - RouteSignedShoreDistanceMeters(south)) * invSpan;
+    return data;
+}
+
+SandDetailData SampleSandDetail(float2 worldXZ, float2 shoreNormal, float2 shoreTangent, float wetMask)
+{
+    const float2 alignedUv =
+        float2(dot(worldXZ, shoreTangent), dot(worldXZ, shoreNormal)) * float2(0.078, 0.185);
+    const float2 grainUv =
+        float2(dot(worldXZ, shoreTangent), dot(worldXZ, shoreNormal)) * float2(0.330, 0.620) +
+        float2(17.0, -9.0);
+    const float4 broad = g_sandDetailTexture.Sample(g_oceanSampler, alignedUv);
+    const float4 fine = g_sandDetailTexture.Sample(g_oceanSampler, grainUv + (broad.rg - 0.5) * 0.18);
+
+    SandDetailData detail;
+    detail.slope =
+        ((broad.rg * 2.0 - 1.0) * 0.050 +
+         (fine.rg * 2.0 - 1.0) * 0.018) *
+        lerp(1.18, 0.62, wetMask);
+    detail.grain = saturate(broad.b * 0.58 + fine.b * 0.42);
+    detail.roughnessNoise = saturate(broad.a * 0.52 + fine.a * 0.48);
+    detail.flecks = smoothstep(0.91, 0.995, fine.b) * (1.0 - wetMask * 0.78);
+    return detail;
+}
+
+struct RouteSwashState
+{
+    float waterCoverage;
+    float foamCoverage;
+    float breakerFoamBand;
+    float swashFoamBand;
+    float lace;
+    float runupMeters;
+    float thinRunupMeters;
+    float pulse;
+    float wetness;
+    float thinSheet;
+    float depthSoftness;
+};
+
+RouteSwashState EvaluateRouteSwash(
+    float2 worldXZ,
+    float shoreDistance,
+    float terrainHeight,
+    float routeWetnessMask,
+    float waveScale,
+    float time,
+    float routeInfluence)
+{
+    // The cross-shore solver supplies the Stockdon et al. R2 reach. A normal
+    // wave uses about half that extreme reach; group/noise modulation supplies
+    // individual uprush and backwash without repainting a static shoreline ring.
+    const float physicalRunupMeters = max(g_nearShoreParams.y, 2.5);
+    const float swashBaseMeters = clamp(physicalRunupMeters * 0.52, 2.5, 18.0);
+    const float swashNoise =
+        ValueNoise(worldXZ * 0.024 + float2(time * 0.055, -time * 0.020)) * 0.58 +
+        ValueNoise(worldXZ * 0.071 + 29.0) * 0.42;
+    const float swashPulse =
+        0.5 + 0.5 * sin(
+            time * max(g_nearShoreParams.x * 0.62, 0.42) +
+            shoreDistance * 0.24 +
+            swashNoise * 5.2);
+    const float runupMeters =
+        swashBaseMeters * lerp(0.54, 1.20, swashPulse) +
+        swashNoise * 1.15;
+    const float thinRunupMeters =
+        clamp(
+            swashBaseMeters * lerp(0.18, 0.68, swashPulse) +
+                (swashNoise - 0.5) * 1.15 +
+                waveScale * 0.10,
+            0.45,
+            min(physicalRunupMeters, 12.0));
+    const float offshoreWaterCoverage =
+        1.0 - smoothstep(-0.55, 0.12, shoreDistance);
+    const float swashSheetCoverage =
+        (1.0 - smoothstep(thinRunupMeters - 0.12, thinRunupMeters + 0.72, shoreDistance)) *
+        smoothstep(-0.20, 0.28, shoreDistance) *
+        (0.20 + 0.24 * swashPulse);
+    const float waterCoverage =
+        saturate(max(offshoreWaterCoverage, swashSheetCoverage));
+    const float breakerFoamBand =
+        smoothstep(-6.5, -2.8, shoreDistance) *
+        (1.0 - smoothstep(-0.90, 0.45, shoreDistance));
+    const float swashFoamBand =
+        smoothstep(-2.2, -0.25, shoreDistance) *
+        (1.0 - smoothstep(0.65, 2.20, shoreDistance)) *
+        lerp(0.72, 1.08, swashPulse);
+    const float swashLace =
+        smoothstep(
+            0.34,
+            0.82,
+            ValueNoise(worldXZ * 0.180 + float2(time * 0.32, -time * 0.18)) * 0.60 +
+            ValueNoise(worldXZ * 0.610 - float2(time * 0.56, time * 0.21)) * 0.40);
+    const float foamCoverage =
+        saturate(
+            max(breakerFoamBand * 0.44, swashFoamBand * (0.10 + swashLace * 0.26))) *
+        waterCoverage;
+    const float waterlineWet =
+        (1.0 - smoothstep(0.35, 3.8, shoreDistance)) *
+        (1.0 - smoothstep(0.05, 0.75, terrainHeight));
+    const float wetBackwashReach = min(runupMeters, 2.4);
+    const float recentBackwash =
+        (1.0 - smoothstep(-1.8, wetBackwashReach + 1.45, shoreDistance)) *
+        (0.30 + 0.70 * swashPulse) *
+        (1.0 - smoothstep(0.16, 0.92, terrainHeight));
+    const float wetness =
+        saturate(waterlineWet * 0.74 + recentBackwash * 0.22 + routeWetnessMask * 0.05);
+
+    RouteSwashState state;
+    state.waterCoverage = lerp(1.0, saturate(waterCoverage), routeInfluence);
+    state.foamCoverage = lerp(1.0, foamCoverage, routeInfluence);
+    state.breakerFoamBand = breakerFoamBand * routeInfluence;
+    state.swashFoamBand = swashFoamBand * routeInfluence;
+    state.lace = swashLace;
+    state.runupMeters = runupMeters;
+    state.thinRunupMeters = thinRunupMeters;
+    state.pulse = swashPulse;
+    state.wetness = wetness * routeInfluence;
+    state.thinSheet = lerp(1.0, saturate(swashSheetCoverage * 2.4), routeInfluence);
+    state.depthSoftness = 1.0;
+    return state;
+}
+
+float TerrainWetMask(TerrainRouteData route, float2 worldXZ, float time)
+{
+    const RouteSwashState swash = EvaluateRouteSwash(
+        worldXZ,
+        route.shoreDistance,
+        route.terrainHeight,
+        route.wetnessMask,
+        max(g_oceanProfile.z, 0.25),
+        time,
+        route.valid);
+    return saturate(swash.wetness);
+}
+
+float RouteUnderwaterShelfMask(float signedShoreDistance)
+{
+    return smoothstep(-22.0, -2.0, signedShoreDistance) * (1.0 - step(0.0, signedShoreDistance));
+}
+
+float RouteWetSandDebugMask(float signedShoreDistance)
+{
+    return smoothstep(-2.0, -0.25, signedShoreDistance) * (1.0 - smoothstep(5.0, 6.0, signedShoreDistance));
+}
+
+float RouteWetSandMaterialMask(float signedShoreDistance)
+{
+    return smoothstep(-0.55, -0.08, signedShoreDistance) * (1.0 - smoothstep(0.45, 1.10, signedShoreDistance));
+}
+
+float3 RouteDrySandAlbedo()
+{
+    return float3(0.905, 0.885, 0.825);
+}
+
+float3 RouteWetSandAlbedo(float wetness)
+{
+    const float3 drySand = RouteDrySandAlbedo();
+    return lerp(drySand, drySand * 0.72, saturate(wetness));
+}
+
+float EvaluateDynamicShoreDistance(
+    float2 worldXZ,
+    float staticShoreDistance,
+    float2 shoreNormal,
+    float time)
+{
+    const float2 safeNormal = length(shoreNormal) > 0.001
+        ? normalize(shoreNormal)
+        : float2(0.0, 1.0);
+    const float2 shoreTangent = float2(-safeNormal.y, safeNormal.x);
+    const float shorePhase = dot(worldXZ, shoreTangent);
+    const float waveNoise = ValueNoise(worldXZ * 0.35 + float2(17.0, -9.0)) * 2.0 - 1.0;
+    const float swash =
+        waveNoise * 0.40 +
+        sin(time * 2.0 + shorePhase * 0.50 + waveNoise * 1.2) * 0.80;
+    return staticShoreDistance + swash;
+}
+
+float RouteDryBeachDebugMask(float signedShoreDistance)
+{
+    return smoothstep(6.0, 8.0, signedShoreDistance) * (1.0 - smoothstep(18.0, 22.0, signedShoreDistance));
+}
+
+float3 RouteSdfSeabedColor(float signedShoreDistance)
+{
+    const float shelf = RouteUnderwaterShelfMask(signedShoreDistance);
+    const float contactSand =
+        smoothstep(-4.0, -1.25, signedShoreDistance) *
+        (1.0 - smoothstep(-0.20, 0.35, signedShoreDistance));
+    const float3 submergedShelf = float3(0.070, 0.430, 0.475);
+    const float3 contactFloor = lerp(submergedShelf, RouteWetSandAlbedo(0.52), 0.22);
+    const float3 deepFloor = float3(0.040, 0.260, 0.320);
+    return lerp(deepFloor, lerp(submergedShelf, contactFloor, contactSand), shelf);
+}
+
+float3 RouteCoastDebugColor(float signedShoreDistance)
+{
+    return saturate(float3(
+        RouteWetSandDebugMask(signedShoreDistance),
+        RouteUnderwaterShelfMask(signedShoreDistance),
+        RouteDryBeachDebugMask(signedShoreDistance)));
+}
+
+)";
+        shader += R"(
 float4 PSTerrain(VSOutput input) : SV_Target
 {
-    const float3 normal = normalize(input.normal);
+    clip(input.worldPosition.y - (g_oceanProfile.x - 0.015));
+
+    const float time = g_oceanCenterDomainTimeCount.z;
+    const TerrainRouteData route = SampleTerrainRouteData(input.worldPosition);
+    const float2 worldXZ = input.worldPosition.xz;
+    const float2 fallbackDirection = normalize(float2(0.84, 0.54));
+    float2 shoreNormal = length(route.sdfGradient) > 0.0002
+        ? normalize(route.sdfGradient)
+        : fallbackDirection;
+    const float2 shoreTangent = float2(-shoreNormal.y, shoreNormal.x);
+
+    float3 normal = normalize(input.normal);
+    if (route.valid > 0.5) {
+        normal = normalize(float3(-route.heightGradient.x, 1.0, -route.heightGradient.y));
+    }
+
+    const float shoreDistance = route.shoreDistance;
+    const float terrainHeight = route.terrainHeight;
+    RouteSwashState terrainSwash = EvaluateRouteSwash(
+        worldXZ,
+        shoreDistance,
+        terrainHeight,
+        route.wetnessMask,
+        max(g_oceanProfile.z, 0.25),
+        time,
+        route.valid);
+    const float staticWetEdgeNoise =
+        (ValueNoise(worldXZ * 0.42 + float2(31.0, -17.0)) * 2.0 - 1.0) * 0.22 +
+        (ValueNoise(worldXZ * 1.15 + float2(-8.0, 43.0)) * 2.0 - 1.0) * 0.08;
+    const float staticWetShoreDistance = shoreDistance + staticWetEdgeNoise;
+    const float wetPatchNoise =
+        ValueNoise(worldXZ * 1.85 + float2(12.0, -34.0)) * 0.55 +
+        ValueNoise(worldXZ * 4.70 + float2(-27.0, 18.0)) * 0.45;
+    const float wetEdgePerturb = (wetPatchNoise - 0.5) * 0.42;
+    const float inlandEdgeNoise =
+        (ValueNoise(worldXZ * 0.052 + float2(11.7, -4.3)) * 2.0 - 1.0) * 6.0 +
+        (ValueNoise(worldXZ * 0.145 + float2(-8.5, 23.1)) * 2.0 - 1.0) * 3.2;
+    const float fingerNoise =
+        smoothstep(
+            0.48,
+            0.86,
+            ValueNoise(
+                float2(
+                    dot(worldXZ, shoreNormal) * 0.050,
+                    dot(worldXZ, shoreTangent) * 0.120) +
+                37.0));
+    const float sandFinger =
+        fingerNoise *
+        smoothstep(5.0, 10.0, shoreDistance) *
+        (1.0 - smoothstep(16.0, 34.0, shoreDistance));
+    const float zonedShoreDistance = shoreDistance + inlandEdgeNoise - sandFinger * 8.5;
+    const float beachMask = route.valid * (1.0 - smoothstep(8.0, 16.0, zonedShoreDistance));
+    const float dryBeachMask =
+        route.valid *
+        smoothstep(2.5, 6.5, zonedShoreDistance) *
+        (1.0 - smoothstep(10.0, 16.0, zonedShoreDistance));
+    const float inlandMask = route.valid * smoothstep(10.0, 22.0, zonedShoreDistance);
+    const float wetCoreDistance = staticWetShoreDistance + wetEdgePerturb;
+    const float explicitWetBand =
+        route.valid *
+        RouteWetSandMaterialMask(wetCoreDistance) *
+        (1.0 - smoothstep(0.02, 1.65, terrainHeight));
+    const float staticRouteWetness =
+        route.valid *
+        route.wetnessMask *
+        (1.0 - smoothstep(0.05, 1.15, terrainHeight)) *
+        (1.0 - smoothstep(1.6, 3.0, shoreDistance));
+    const float swashReachNoise =
+        (ValueNoise(worldXZ * 0.58 + float2(-19.0, 6.0)) * 2.0 - 1.0) * 0.16 +
+        (ValueNoise(worldXZ * 2.20 + float2(47.0, -31.0)) * 2.0 - 1.0) * 0.06;
+    const float swashReachDistance = shoreDistance + swashReachNoise;
+    const float swashDampReach =
+        terrainSwash.thinSheet *
+        smoothstep(-0.10, 0.24, swashReachDistance) *
+        (1.0 - smoothstep(
+            terrainSwash.thinRunupMeters + 0.08,
+            terrainSwash.thinRunupMeters + 0.78,
+            swashReachDistance));
+    const float swashDampUnderlay =
+        route.valid *
+        saturate(max(terrainSwash.wetness * 0.58, swashDampReach * 1.02)) *
+        (1.0 - smoothstep(0.04, 1.42, terrainHeight));
+    const float edgeMoisture =
+        smoothstep(-0.70, -0.10, staticWetShoreDistance + wetEdgePerturb * 0.20) *
+        (1.0 - smoothstep(0.82, 1.85, staticWetShoreDistance + wetEdgePerturb * 0.28));
+    const float inlandDampFalloff =
+        1.0 - smoothstep(0.95, 2.55, shoreDistance);
+    const float dampHalo =
+        route.valid *
+        edgeMoisture *
+        inlandDampFalloff *
+        (1.0 - smoothstep(0.04, 1.35, terrainHeight)) *
+        lerp(0.16, 0.38, wetPatchNoise);
+    const float wetCoreMask =
+        saturate(max(explicitWetBand * (0.32 + wetPatchNoise * 0.12), staticRouteWetness * 0.04)) *
+        route.valid *
+        (1.0 - smoothstep(1.2, 2.4, shoreDistance));
+    const float dampWetMask = saturate(max(max(dampHalo, wetCoreMask * 0.35), swashDampUnderlay * 0.92));
+    const float materialWetMask =
+        saturate(max(wetCoreMask, swashDampUnderlay * 0.62));
+    if (g_oceanVisualDebugParams.y > 0.5 && route.valid > 0.5) {
+        return float4(RouteCoastDebugColor(shoreDistance), 1.0);
+    }
+    const SandDetailData sandDetail = SampleSandDetail(worldXZ, shoreNormal, shoreTangent, dampWetMask);
+    const float cuspEnvelope =
+        smoothstep(-6.0, 36.0, route.shoreDistance) *
+        (1.0 - smoothstep(145.0, 310.0, route.shoreDistance));
+    const float ripplePhase =
+        dot(worldXZ, shoreTangent) * 0.205 +
+        ValueNoise(worldXZ * 0.018 + 3.0) * 3.9 +
+        route.shoreDistance * 0.018;
+    const float cuspPhase =
+        dot(worldXZ, shoreNormal) * 0.115 +
+        ValueNoise(worldXZ * 0.010 + 19.0) * 4.5;
+    const float2 cuspSlope =
+        (shoreTangent * (cos(ripplePhase) * 0.020) +
+         shoreNormal * (cos(cuspPhase) * 0.026)) *
+        cuspEnvelope;
+    const float2 detailSlope =
+        shoreTangent * sandDetail.slope.x +
+        shoreNormal * sandDetail.slope.y +
+        cuspSlope;
+    normal = normalize(normal + float3(-detailSlope.x, 0.0, -detailSlope.y));
+
+    const float dryBlend =
+        saturate(
+            smoothstep(3.0, 9.0, zonedShoreDistance) *
+            smoothstep(0.16, 1.08, terrainHeight) *
+            (1.0 - inlandMask * 0.86));
+    const float dampBlend = saturate(max((1.0 - materialWetMask) * (1.0 - dryBlend), dampWetMask * 0.48));
+    const float3 drySand = RouteDrySandAlbedo();
+    const float3 wetSand = RouteWetSandAlbedo(0.62);
+    const float3 dampWetSand = RouteWetSandAlbedo(0.32);
+    const float3 dampSand = RouteWetSandAlbedo(0.08);
+    const float3 sunBleachedSand = float3(0.965, 0.955, 0.905);
+    const float3 duneSand = float3(0.650, 0.620, 0.510);
+    const float3 coastalSoil = float3(0.345, 0.330, 0.230);
+    const float3 coastalScrub = float3(0.250, 0.365, 0.200);
+    float3 albedo = lerp(dampSand, drySand, dryBlend);
+    albedo = lerp(albedo, sunBleachedSand, saturate((sandDetail.grain - 0.50) * 0.58 + dryBlend * 0.10) * dryBeachMask);
+    albedo = lerp(albedo, float3(0.970, 0.960, 0.920), sandDetail.flecks * 0.075 * dryBeachMask);
+    const float inlandNoise =
+        ValueNoise(worldXZ * 0.025 + 11.0) * 0.58 +
+        ValueNoise(worldXZ * 0.086 - 7.0) * 0.42;
+    const float scrubMask =
+        smoothstep(0.42, 0.78, inlandNoise) *
+        smoothstep(12.0, 30.0, zonedShoreDistance);
+    const float3 inlandMaterial =
+        lerp(
+            duneSand,
+            lerp(coastalSoil, coastalScrub, scrubMask),
+            smoothstep(12.0, 27.0, zonedShoreDistance));
+    albedo = lerp(albedo, inlandMaterial, inlandMask);
+    albedo = lerp(albedo, dampWetSand, saturate((dampWetMask - materialWetMask * 0.12) * 0.52));
+    albedo = lerp(albedo, wetSand, materialWetMask * 0.68);
+
     const float3 lightDirection = normalize(g_sunDirectionIntensity.xyz);
+    const float3 viewDirection = normalize(g_cameraPosition.xyz - input.worldPosition);
+    const float3 cameraToPixel = -viewDirection;
+    const float3 halfVector = normalize(lightDirection + viewDirection);
     const float nDotL = saturate(dot(normal, lightDirection));
+    const float nDotV = saturate(dot(normal, viewDirection));
+    const float nDotH = saturate(dot(normal, halfVector));
     const float sunIntensity = max(g_sunDirectionIntensity.w, 0.0);
-    const float3 baseColor = saturate(input.color.rgb);
-    const float vegetationNoise =
-        lerp(0.90, 1.05, ValueNoise(input.worldPosition.xz * 0.024)) *
-        lerp(0.96, 1.04, ValueNoise(input.worldPosition.xz * 0.105 + 17.0));
-    const float3 ambient = g_ambientColor.rgb * baseColor * 0.34;
-    const float3 diffuse = g_sunColorSpecular.rgb * baseColor * nDotL * 0.62 * sunIntensity;
-    return float4(saturate((ambient + diffuse) * vegetationNoise), 1.0);
+    const float dryRoughness =
+        saturate(
+            lerp(0.82, 0.58, dampBlend) +
+            inlandMask * 0.14 +
+            (sandDetail.roughnessNoise - 0.5) * 0.16);
+    const float dampRoughness = lerp(dryRoughness, 0.56, dampWetMask * 0.32);
+    const float roughness = lerp(dampRoughness, 0.20, materialWetMask * 0.72);
+    const float3 f0 = lerp(float3(0.028, 0.027, 0.025), float3(0.185, 0.175, 0.155), materialWetMask);
+    const float d = GgxDistribution(nDotH, max(roughness, 0.08));
+    const float g = GgxGeometrySmith(nDotV, nDotL, max(roughness, 0.08));
+    const float3 fresnel = FresnelSchlick(nDotV, f0);
+    const float wetGrazingFresnel = pow(saturate(1.0 - nDotV), 5.0);
+    const float wetSpecularWeight = materialWetMask * lerp(0.02, 0.35, wetGrazingFresnel);
+    const float3 mutedWetSky =
+        lerp(AnalyticalSky(reflect(cameraToPixel, normal)), g_ambientColor.rgb, 0.62);
+    const float3 sunSpecular =
+        min(d * g * fresnel / max(4.0 * nDotV * nDotL, 0.001), float3(5.0, 4.5, 3.8)) *
+        nDotL *
+        g_sunColorSpecular.rgb *
+        sunIntensity *
+        lerp(0.10, 2.35, materialWetMask);
+    const float3 skyReflection =
+        mutedWetSky *
+        wetSpecularWeight *
+        0.16;
+    const float sandOcclusion =
+        lerp(0.78, 1.0, smoothstep(0.42, 0.96, normal.y)) *
+        lerp(0.90, 1.09, sandDetail.grain);
+    const float wetDiffuseDamping = lerp(1.0, 0.58, materialWetMask);
+    const float wetSheen =
+        wetSpecularWeight *
+        (0.20 + 0.45 * nDotL);
+    const float3 ambient = g_ambientColor.rgb * albedo * lerp(0.44, 0.60, saturate(dryBlend + inlandMask * 0.35));
+    const float3 diffuse = g_sunColorSpecular.rgb * albedo * nDotL * 0.66 * sunIntensity * wetDiffuseDamping * (1.0 - wetSpecularWeight);
+    const float3 wetSkySheen = mutedWetSky * wetSheen * 0.055;
+    return float4(saturate((ambient + diffuse) * sandOcclusion + sunSpecular + skyReflection + wetSkySheen), 1.0);
 }
+)";
+        shader += R"(
 
 float4 PSMangrove(VSOutput input) : SV_Target
 {
@@ -1024,13 +1626,17 @@ float4 PSMinimap(PostOutput input) : SV_Target
     float alpha = 0.76;
     if (inRoute) {
         const float4 route = g_routeTexture.SampleLevel(g_routeSampler, routeUv, 0.0);
-        const float land = smoothstep(0.42, 0.66, route.g);
-        const float hazard = 1.0 - smoothstep(g_minimapParams.y, g_minimapParams.y + 0.85, route.r);
-        const float shoalLine = 1.0 - smoothstep(4.8, 5.8, route.r);
-        const float3 waterColor = MinimapDepthColor(route.r);
-        const float3 grassTint = float3(0.08, 0.38, 0.20);
-        const float3 landColor = lerp(float3(0.70, 0.62, 0.42), float3(0.40, 0.54, 0.28), saturate(route.b * 0.58 + route.a * 0.18));
-        mapColor = lerp(waterColor, grassTint, route.b * 0.38 * (1.0 - land));
+        const float routeDepth = RouteDerivedWaterDepthMeters(route);
+        const float routeHeight = RouteTerrainHeightRelativeToSeaMeters(route);
+        const float routeDistance = RouteSignedShoreDistanceMeters(route);
+        const float land = RouteDryLandMask(route);
+        const float hazard = 1.0 - smoothstep(g_minimapParams.y, g_minimapParams.y + 0.85, routeDepth);
+        const float shoalLine = 1.0 - smoothstep(4.8, 5.8, routeDepth);
+        const float3 waterColor = MinimapDepthColor(routeDepth);
+        const float3 reefTint = float3(0.86, 0.76, 0.52);
+        const float landDryness = saturate(smoothstep(0.0, 82.0, routeDistance) * 0.74 + routeHeight * 0.26);
+        const float3 landColor = lerp(float3(0.78, 0.66, 0.42), float3(0.94, 0.84, 0.58), landDryness);
+        mapColor = lerp(waterColor, reefTint, RouteMaterialBlend(route) * 0.28 * (1.0 - land));
         mapColor = lerp(mapColor, float3(1.0, 0.10, 0.02), hazard * (1.0 - land) * 0.72);
         mapColor = lerp(mapColor, float3(0.95, 0.64, 0.16), shoalLine * (1.0 - land) * 0.18);
         mapColor = lerp(mapColor, landColor, land);
@@ -1142,6 +1748,9 @@ float4 PSSpray(VSOutput input) : SV_Target
     const float crossFade = 1.0 - smoothstep(0.10, 0.86, abs(centered.x));
     const float lengthFade = 1.0 - smoothstep(0.20, 1.0, abs(centered.y));
     const float sharpStreak = saturate(crossFade * lengthFade);
+    const float radialFade = 1.0 - smoothstep(0.55, 1.05, length(centered));
+    const float surfaceFoamMask = smoothstep(0.45, 0.82, normal.y);
+    const float shapeFade = lerp(sharpStreak, max(sharpStreak, radialFade), surfaceFoamMask);
     const float2 dropletUv =
         input.worldPosition.xz * 10.5 +
         centered * float2(18.0, 5.2) +
@@ -1171,7 +1780,7 @@ float4 PSSpray(VSOutput input) : SV_Target
         baseWater *
         saturate(g_ambientColor.rgb * 0.90 + g_sunColorSpecular.rgb * (0.22 + nDotL * 0.95) * g_sunDirectionIntensity.w) +
         specular;
-    const float alpha = saturate(input.color.a * sharpStreak * (0.10 + droplets * 1.25 + fineSparkle * 0.65));
+    const float alpha = saturate(input.color.a * shapeFade * (0.10 + droplets * 1.25 + fineSparkle * 0.65));
     return float4(saturate(lit), alpha);
 }
 )";
@@ -1210,10 +1819,25 @@ float4 RouteMapData(float2 worldXZ, out bool inRoute)
         all(uv >= 0.0) &&
         all(uv <= 1.0);
     if (!inRoute) {
-        return float4(g_routeParams.w, 0.0, 0.0, 0.0);
+        return float4(-g_routeParams.w, -10000.0, 0.0, 0.0);
     }
 
     return g_routeTexture.SampleLevel(g_routeSampler, uv, 0.0);
+}
+
+float2 RouteSdfNormal(float2 worldXZ)
+{
+    const float2 uv = RouteMapUv(worldXZ);
+    const float sampleMeters = max(max(g_routeParams.x, g_routeParams.y) * 0.001953125, 3.5);
+    const float2 uvStep = g_routeOriginInvSize.zw * sampleMeters;
+    const float4 east = g_routeTexture.SampleLevel(g_routeSampler, saturate(uv + float2(uvStep.x, 0.0)), 0.0);
+    const float4 west = g_routeTexture.SampleLevel(g_routeSampler, saturate(uv - float2(uvStep.x, 0.0)), 0.0);
+    const float4 north = g_routeTexture.SampleLevel(g_routeSampler, saturate(uv + float2(0.0, uvStep.y)), 0.0);
+    const float4 south = g_routeTexture.SampleLevel(g_routeSampler, saturate(uv - float2(0.0, uvStep.y)), 0.0);
+    const float2 gradient = float2(
+        RouteSignedShoreDistanceMeters(east) - RouteSignedShoreDistanceMeters(west),
+        RouteSignedShoreDistanceMeters(north) - RouteSignedShoreDistanceMeters(south));
+    return length(gradient) > 0.001 ? normalize(gradient) : float2(0.0, 1.0);
 }
 
 float KeyWestSandbarBlend(float2 worldXZ)
@@ -1221,8 +1845,9 @@ float KeyWestSandbarBlend(float2 worldXZ)
     bool inRoute = false;
     const float4 route = RouteMapData(worldXZ, inRoute);
     if (inRoute) {
-        const float shallowBank = 1.0 - smoothstep(2.0, max(g_routeParams.w * 0.52, 3.0), route.r);
-        return saturate((shallowBank * 0.78 + route.a * 0.38) * (1.0 - route.g));
+        const float depth = RouteDerivedWaterDepthMeters(route);
+        const float shallowBank = 1.0 - smoothstep(2.0, max(g_routeParams.w * 0.52, 3.0), depth);
+        return saturate((shallowBank * 0.78 + RouteFoamWetnessMask(route) * 0.38) * (1.0 - RouteDryLandMask(route)));
     }
 
     const float sandbarScale = max(g_oceanBottomParams.y, 1.0);
@@ -1238,7 +1863,7 @@ float KeyWestDepthMeters(float2 worldXZ)
     bool inRoute = false;
     const float4 route = RouteMapData(worldXZ, inRoute);
     if (inRoute) {
-        return max(route.r, 0.03);
+        return max(RouteDerivedWaterDepthMeters(route), 0.03);
     }
 
     const float shallowDepth = max(g_oceanAppearanceParams.y, 0.05);
@@ -1254,7 +1879,7 @@ float KeyWestSeagrassBlend(float2 worldXZ)
     bool inRoute = false;
     const float4 route = RouteMapData(worldXZ, inRoute);
     if (inRoute) {
-        return saturate(route.b * (1.0 - route.g));
+        return 0.0;
     }
 
     const float depth = KeyWestDepthMeters(worldXZ);
@@ -1282,16 +1907,18 @@ VSOutput VSSeabed(VSInput input)
     const float2 worldXZ = g_oceanCenterDomainTimeCount.xy + input.position.xz;
     bool inRoute = false;
     const float4 route = RouteMapData(worldXZ, inRoute);
-    const float routeActive = inRoute ? 1.0 : 0.0;
-    const float depth = inRoute ? max(route.r, 0.03) : KeyWestDepthMeters(worldXZ);
+    const float terrainHeight = inRoute
+        ? -max(RouteDerivedWaterDepthMeters(route), 0.70)
+        : -KeyWestDepthMeters(worldXZ);
     const float keyWestAppearance = step(0.5, g_oceanAppearanceParams.x);
-    const float seabedY = g_oceanProfile.x - depth;
+    const float routeTerrainSeparation = 0.0;
+    const float seabedY = g_oceanProfile.x + terrainHeight - routeTerrainSeparation;
     const float3 world = float3(worldXZ.x, seabedY, worldXZ.y);
 
     VSOutput output;
     output.position = mul(float4(world, 1.0), g_worldToClip);
     output.normal = float3(0.0, 1.0, 0.0);
-    output.color = float4(1.0, 1.0, 1.0, max(keyWestAppearance, routeActive));
+    output.color = float4(1.0, 1.0, 1.0, keyWestAppearance);
     output.worldPosition = world;
     output.uv = input.uv;
     output.foam = 0.0;
@@ -1299,6 +1926,8 @@ VSOutput VSSeabed(VSInput input)
     output.crestCue = 0.0;
     output.troughCue = 0.0;
     output.breakerCue = 0.0;
+    output.aeration = 0.0;
+    output.surfDomain = 0.0;
     return output;
 }
 
@@ -1325,10 +1954,22 @@ float4 PSSeabed(VSOutput input) : SV_Target
     const float2 worldXZ = input.worldPosition.xz;
     bool inRoute = false;
     const float4 route = RouteMapData(worldXZ, inRoute);
-    const float depth = inRoute ? max(route.r, 0.03) : KeyWestDepthMeters(worldXZ);
-    const float landMask = inRoute ? saturate(route.g) : 0.0;
-    const float shoreSand = inRoute ? saturate(route.a) * (1.0 - landMask) : 0.0;
-    const float grass = inRoute ? saturate(route.b) * (1.0 - landMask) : 0.0;
+    const float depth = inRoute ? max(RouteDerivedWaterDepthMeters(route), 0.03) : KeyWestDepthMeters(worldXZ);
+    const float bottomNoise =
+        ValueNoise(worldXZ * 0.18) * 0.080 +
+        ValueNoise(worldXZ * 0.72 + 13.0) * 0.040;
+    if (inRoute) {
+        const float signedShoreDistance = RouteSignedShoreDistanceMeters(route);
+        if (g_oceanVisualDebugParams.y > 0.5) {
+            return float4(RouteCoastDebugColor(signedShoreDistance), 1.0);
+        }
+        float3 routeFloor = RouteSdfSeabedColor(signedShoreDistance);
+        routeFloor *= 0.96 + bottomNoise * 0.16;
+        return float4(saturate(routeFloor), 1.0);
+    }
+    const float landMask = inRoute ? RouteDryLandMask(route) : 0.0;
+    const float shoreSand = inRoute ? saturate(RouteFoamWetnessMask(route)) * (1.0 - landMask) : 0.0;
+    const float grass = 0.0;
     const float shallowFactor = 1.0 - smoothstep(0.5, 5.0, depth);
     const float materialSand = 1.0 - grass;
     const float sandWeight = saturate(shallowFactor * shoreSand * materialSand);
@@ -1340,9 +1981,6 @@ float4 PSSeabed(VSOutput input) : SV_Target
         LayeredCaustics(worldXZ, g_oceanCenterDomainTimeCount.z, depth) *
         bottomVisibility *
         sandWeight;
-    const float bottomNoise =
-        ValueNoise(worldXZ * 0.18) * 0.080 +
-        ValueNoise(worldXZ * 0.72 + 13.0) * 0.040;
     const float3 deepFloor = g_keyWestDeepColor.rgb * 0.28;
     const float3 sand = float3(0.68, 0.65, 0.55);
     const float3 grassColor = g_keyWestGrassColor.rgb * 0.70;
@@ -1352,6 +1990,8 @@ float4 PSSeabed(VSOutput input) : SV_Target
     bottom += float3(1.0, 0.92, 0.66) * caustics * 0.18;
     return float4(lerp(deepFloor, saturate(bottom), keyWestAppearance), 1.0);
 }
+)";
+        shader += R"(
 
 float3 KeyWestBaseColor(float2 worldXZ, float heightAboveMean, float totalSlope)
 {
@@ -1384,30 +2024,22 @@ float3 KeyWestBaseColor(float2 worldXZ, float heightAboveMean, float totalSlope)
 
 float3 RouteMapBaseColor(float4 routeData, float heightAboveMean, float totalSlope)
 {
-    const float depth = max(routeData.r, 0.03);
-    const float material = saturate(routeData.b);
-    const float shore = saturate(routeData.a);
-    const float grassMask = pow(material, 1.15);
+    const float depth = max(RouteDerivedWaterDepthMeters(routeData), 0.03);
+    const float signedShoreDistance = RouteSignedShoreDistanceMeters(routeData);
 
-    float3 waterColor = float3(0.72, 0.95, 0.90);
-    waterColor = lerp(waterColor, float3(0.08, 0.86, 0.78), smoothstep(0.08, 0.75, depth));
-    waterColor = lerp(waterColor, float3(0.03, 0.34, 0.48), smoothstep(1.60, 5.50, depth));
-    waterColor = lerp(waterColor, float3(0.01, 0.08, 0.24), smoothstep(6.00, 12.00, depth));
+    float3 waterColor = float3(0.120, 0.720, 0.790);
+    waterColor = lerp(waterColor, float3(0.045, 0.560, 0.660), smoothstep(0.18, 1.80, depth));
+    waterColor = lerp(waterColor, float3(0.015, 0.315, 0.500), smoothstep(2.00, 6.50, depth));
+    waterColor = lerp(waterColor, float3(0.006, 0.085, 0.235), smoothstep(7.00, 16.00, depth));
 
-    const float3 sandBottom = float3(0.90, 0.86, 0.66) * (1.0 + shore * 0.10);
-    const float3 grassBottom = float3(0.055, 0.120, 0.045);
-    const float3 bottomColor = lerp(sandBottom, grassBottom, grassMask);
-    const float bottomVisibility =
-        exp(-depth / max(g_oceanAppearanceParams.w * 0.70, 3.0)) *
-        (1.0 - smoothstep(4.0, 7.0, depth));
+    const float3 routeFloorTint = RouteSdfSeabedColor(signedShoreDistance);
+    const float bottomHint =
+        RouteUnderwaterShelfMask(signedShoreDistance) *
+        (1.0 - smoothstep(0.05, 2.35, depth)) *
+        0.12;
+    float3 color = lerp(waterColor, routeFloorTint, bottomHint);
 
-    float3 color =
-        waterColor * (1.0 - bottomVisibility * 0.25) +
-        bottomColor * bottomVisibility * 0.58;
-
-    const float shallowGrass = grassMask * bottomVisibility * (1.0 - smoothstep(4.0, 7.0, depth));
-    color *= lerp(float3(1.0, 1.0, 1.0), float3(0.82, 0.92, 0.76), shallowGrass * 0.35);
-    color = lerp(color, waterColor * 1.08, saturate(max(heightAboveMean, 0.0) * 0.06 + totalSlope * 0.07 + shore * 0.08));
+    color = lerp(color, waterColor * 1.05, saturate(max(heightAboveMean, 0.0) * 0.04 + totalSlope * 0.05));
     return saturate(color);
 }
 
@@ -1439,6 +2071,80 @@ float3 OpenOceanBaseColor(
     return saturate(color);
 }
 
+float3 BeerLambertCoastalWater(
+    float3 currentWater,
+    float3 bottomAlbedo,
+    float viewPathMeters,
+    float verticalDepthMeters,
+    float foamDensity,
+    float bottomVisibilityScale,
+    float nDotL,
+    float keyWestAppearance,
+    float routeInfluence)
+{
+    const float clarity = max(g_oceanAppearanceParams.w, 2.2);
+    const float pathDepth = clamp(viewPathMeters, 0.0, 34.0);
+    const float verticalDepth = clamp(verticalDepthMeters, 0.02, 24.0);
+    const float routePath = max(verticalDepth * 1.75, pathDepth * 0.18);
+    const float opticalPath = clamp(lerp(pathDepth * 0.72, routePath, routeInfluence), 0.02, 32.0);
+    const float depthCue = clamp(lerp(pathDepth * 0.58, verticalDepth, routeInfluence * 0.72), 0.02, 24.0);
+    const float clarityScale = saturate((clarity - 2.0) / 12.0);
+    const float3 absorptionCoeff = lerp(
+        float3(0.58, 0.205, 0.070),
+        float3(0.32, 0.115, 0.042),
+        clarityScale);
+    const float3 transmittance = exp(-absorptionCoeff * opticalPath);
+    const float shallowToMid = smoothstep(0.45, 5.5, depthCue);
+    const float midToDeep = smoothstep(4.5, 18.0, depthCue);
+    const float3 shallowScatter = float3(0.220, 0.820, 0.820);
+    const float3 midScatter = float3(0.045, 0.460, 0.550);
+    const float3 deepScatter = float3(0.006, 0.130, 0.245);
+    const float3 scatterColor = lerp(lerp(shallowScatter, midScatter, shallowToMid), deepScatter, midToDeep);
+    const float bottomVisibility =
+        exp(-opticalPath / max(clarity * 0.82, 1.5)) *
+        (1.0 - smoothstep(8.0, 18.0, depthCue)) *
+        lerp(1.0, 0.12, routeInfluence) *
+        saturate(bottomVisibilityScale);
+    const float3 attenuatedBottom = bottomAlbedo * transmittance * bottomVisibility;
+    const float3 volumeScatter =
+        scatterColor *
+        (1.0 - transmittance) *
+        (0.58 + 0.42 * saturate(nDotL));
+    const float3 opticalColor = saturate(attenuatedBottom + volumeScatter);
+    const float foamShield = 1.0 - saturate(foamDensity * 0.72);
+    const float opticalWeight =
+        smoothstep(0.08, 1.40, opticalPath) *
+        lerp(0.58, 0.82, keyWestAppearance) *
+        foamShield;
+    return lerp(currentWater, opticalColor, saturate(opticalWeight));
+}
+
+float3 ScreenSpaceRefractedScene(
+    float2 pixelPosition,
+    float3 normal,
+    float opticalDepthMeters,
+    float foamDensity,
+    float fresnelReflectance,
+    float routeDepthSoftness,
+    float routeInfluence)
+{
+    const float2 screenUv = pixelPosition * g_postParams.xy;
+    const float shallowVisibility =
+        (1.0 - smoothstep(1.25, 12.0, opticalDepthMeters)) *
+        (1.0 - saturate(foamDensity * 0.72)) *
+        (1.0 - saturate(fresnelReflectance * 2.8));
+    const float routeSheetVisibility = lerp(1.0, saturate(routeDepthSoftness * 1.18), routeInfluence);
+    const float distortionScale =
+        (0.0011 + shallowVisibility * 0.0042) *
+        routeSheetVisibility *
+        (1.0 - saturate(foamDensity * 0.40));
+    const float2 refractedUv = clamp(
+        screenUv + normal.xz * distortionScale,
+        g_postParams.xy * 2.0,
+        1.0 - g_postParams.xy * 2.0);
+    return ResolveSceneAntiAlias(refractedUv, g_postParams.xy);
+}
+
 float2 OpenOceanWindDirection()
 {
     const float2 direction = g_waveDirAmp[0].xy;
@@ -1461,6 +2167,54 @@ float2 OpenOceanRippleSlope(float2 worldXZ, float time)
     slope += dirA * (cos(dot(worldXZ, dirA) * 2.55 - time * 3.95 + fineNoise * 1.2) * 0.060);
     slope += dirB * (cos(dot(worldXZ, dirB) * 5.20 - time * 6.75 + broadNoise * 2.0) * 0.030);
     return slope * lerp(0.78, 1.32, broadNoise) * lerp(0.88, 1.30, gust);
+}
+
+float SquallWeatherMask(float2 worldXZ, float time)
+{
+    const float2 wind = OpenOceanWindDirection();
+    const float2 crossWind = float2(-wind.y, wind.x);
+    const float along = dot(worldXZ, wind);
+    const float across = dot(worldXZ, crossWind);
+    const float wide =
+        ValueNoise(float2(along * 0.0036 - time * 0.030, across * 0.0068 + time * 0.010));
+    const float broken =
+        ValueNoise(float2(along * 0.0100 - time * 0.085, across * 0.0180 + 19.0));
+    const float front =
+        0.5 + 0.5 * sin(along * 0.012 - time * 0.62 + broken * 4.2);
+    const float band =
+        0.5 + 0.5 * sin(across * 0.020 + along * 0.003 - time * 0.075 + wide * 2.6);
+    const float cell = wide * 0.52 + broken * 0.24 + front * 0.14 + band * 0.10;
+    return smoothstep(0.34, 0.72, cell);
+}
+
+float2 SquallWindStreakSlope(float2 worldXZ, float time)
+{
+    const float2 wind = OpenOceanWindDirection();
+    const float2 crossWind = float2(-wind.y, wind.x);
+    const float along = dot(worldXZ, wind);
+    const float across = dot(worldXZ, crossWind);
+    const float rowPhase = sin(along * 0.021 + across * 0.037) * 2.6;
+    const float longRows =
+        sin(across * 1.85 + rowPhase + time * 0.34);
+    const float fineRows =
+        sin(across * 5.60 - along * 0.065 + time * 1.25 + rowPhase * 1.7);
+    return
+        crossWind * (longRows * 0.026 + fineRows * 0.010) +
+        wind * (sin(along * 0.80 - time * 2.10 + rowPhase) * 0.010);
+}
+
+float SquallFoamStreakMask(float2 worldXZ, float time)
+{
+    const float2 wind = OpenOceanWindDirection();
+    const float2 crossWind = float2(-wind.y, wind.x);
+    const float along = dot(worldXZ, wind);
+    const float across = dot(worldXZ, crossWind);
+    const float rowPhase = sin(along * 0.023 + across * 0.041) * 3.4;
+    const float rows =
+        0.5 + 0.5 * sin(across * 1.18 + rowPhase);
+    const float torn =
+        0.5 + 0.5 * sin(along * 0.048 - time * 0.36 + across * 0.19 + rowPhase * 0.7);
+    return smoothstep(0.64, 0.94, rows * 0.58 + torn * 0.42);
 }
 
 float2 SampleNormalMapSlope(float2 uv)
@@ -1492,6 +2246,38 @@ float2 CapillaryNormalSlope(float2 worldXZ, float time)
         SampleNormalMapSlope(uvB) * 0.018 +
         SampleNormalMapSlope(uvC) * 0.006 +
         SampleNormalMapSlope(uvD) * 0.0015;
+}
+
+)";
+        shader += R"(
+
+float2 ShallowMicroRippleSlope(float2 worldXZ, float time, float shallowStrength)
+{
+    const float2 wind = OpenOceanWindDirection();
+    const float2 crossWind = float2(-wind.y, wind.x);
+    const float2 dirA = normalize(wind * 0.78 + crossWind * 0.63);
+    const float2 dirB = normalize(-wind * 0.38 + crossWind * 0.92);
+    const float2 dirC = normalize(wind * 0.18 - crossWind * 0.98);
+    const float phaseA =
+        dot(worldXZ, dirA) * 9.8 +
+        ValueNoise(worldXZ * 0.46 + float2(time * 0.34, -time * 0.21)) * 3.2 -
+        time * 7.6;
+    const float phaseB =
+        dot(worldXZ, dirB) * 17.5 +
+        ValueNoise(worldXZ * 0.92 - float2(time * 0.41, time * 0.29)) * 2.1 +
+        time * 11.4;
+    const float phaseC =
+        dot(worldXZ, dirC) * 31.0 +
+        ValueNoise(worldXZ * 1.70 + 23.0) * 1.7 -
+        time * 16.0;
+    const float packet =
+        0.58 +
+        0.42 * ValueNoise(float2(dot(worldXZ, wind) * 0.12 - time * 0.20, dot(worldXZ, crossWind) * 0.19));
+    const float2 slope =
+        dirA * cos(phaseA) * 0.026 +
+        dirB * cos(phaseB) * 0.014 +
+        dirC * cos(phaseC) * 0.007;
+    return slope * packet * shallowStrength;
 }
 
 float3 FresnelSchlick(float cosTheta, float3 f0)
@@ -1559,6 +2345,7 @@ float FoamBreakupMask(float2 worldXZ, float time, float rawFoam)
     const float threshold = lerp(0.56, 0.18, saturate(rawFoam));
     return smoothstep(threshold - 0.14, threshold + 0.18, rawFoam * (0.52 + cells * 1.18));
 }
+
 )";
         shader += R"(
 
@@ -1569,6 +2356,24 @@ VSOutput VSOcean(VSInput input)
     const int componentCount = min((int)g_oceanCenterDomainTimeCount.w, 48);
 
     const float2 baseWorldXZ = center + input.position.xz;
+    const float surfKeyWestAppearance = step(0.5, g_oceanAppearanceParams.x);
+    bool inRouteForSurf = false;
+    const float4 routeForSurf = RouteMapData(baseWorldXZ, inRouteForSurf);
+    const float routeSurfInfluence = (inRouteForSurf ? 1.0 : 0.0) * surfKeyWestAppearance;
+    const float routeSurfDepth = max(RouteDerivedWaterDepthMeters(routeForSurf), 0.10);
+    const float routeSurfSdf = RouteSignedShoreDistanceMeters(routeForSurf);
+    const float2 routeSurfNormal = routeSurfInfluence > 0.5 ? RouteSdfNormal(baseWorldXZ) : float2(0.0, 1.0);
+    const float routeSurfBand =
+        routeSurfInfluence *
+        smoothstep(-32.0, -4.0, routeSurfSdf) *
+        (1.0 - smoothstep(0.50, 7.00, routeSurfSdf));
+    // FEATURE: Coastline/StationarySurfDomain
+    // The boat/camera-centered open-ocean grid must not own shoreline shoaling.
+    // Any depth-modulated surf geometry on this moving grid produces apparent
+    // wave speed changes when the boat moves. The stationary surf-domain pass
+    // owns broad breaker geometry and aeration.
+    const float routeShoal = 0.0;
+    const float surfWaveScale = max(g_oceanProfile.z, 0.25);
     float2 horizontalDisplacement = 0.0;
     float heightDelta = 0.0;
     float dhdx = 0.0;
@@ -1585,7 +2390,11 @@ VSOutput VSOcean(VSInput input)
         }
 
         const float2 direction = normalize(g_waveDirAmp[i].xy);
-        const float amplitude = g_waveDirAmp[i].z;
+        const float shoreFacing = smoothstep(0.05, 0.72, dot(direction, routeSurfNormal));
+        const float componentShoal = routeShoal * shoreFacing;
+        const float ampGain = lerp(1.0, 1.55, componentShoal);
+        const float steepnessGain = lerp(1.0, 2.15, componentShoal);
+        const float amplitude = g_waveDirAmp[i].z * ampGain;
         const float wavelength = max(g_waveDirAmp[i].w, 0.01);
         const float phase = g_wavePhaseOmegaSteepCrest[i].x;
         const float omega = g_wavePhaseOmegaSteepCrest[i].y;
@@ -1607,10 +2416,21 @@ VSOutput VSOcean(VSInput input)
         const float positiveCrest = saturate(s);
         const float crestBlade = positiveCrest * positiveCrest * positiveCrest;
         const float crestNeedle = crestBlade * positiveCrest;
-        const float choppiness = saturate(steepness * (2.05 + crestSharpness * 1.90));
+        const float choppiness = saturate(steepness * steepnessGain * (2.05 + crestSharpness * 1.90));
         const float crestPull = lerp(1.05, 1.85, crestBlade);
         const float chopAmplitude = min(amplitude * choppiness * crestPull, wavelength * 0.20);
         horizontalDisplacement += direction * (chopAmplitude * c);
+        const float componentBreakerRatio =
+            (amplitude * (1.45 + crestSharpness * 0.35 + steepness * 0.25)) /
+            max(routeSurfDepth, 0.22);
+        const float componentBreakCue =
+            componentShoal *
+            smoothstep(0.50, 0.75, componentBreakerRatio) *
+            crestNeedle;
+        const float crestPitch =
+            min(1.15, amplitude * 0.85 + 0.18) *
+            componentBreakCue;
+        horizontalDisplacement += routeSurfNormal * crestPitch;
         const float jacobianTerm = -chopAmplitude * k * s;
         dDxDx += jacobianTerm * direction.x * direction.x;
         dDxDz += jacobianTerm * direction.x * direction.y;
@@ -1631,6 +2451,14 @@ VSOutput VSOcean(VSInput input)
         dhdx += slope * direction.x;
         dhdz += slope * direction.y;
     }
+
+    // The camera-centered ocean grid cannot carry broad shoreline breaker
+    // geometry without boat-speed/LOD artifacts. Keep this surf-train
+    // diagnostic disabled until it is moved to a stationary shore ribbon mesh
+    // or a stable spectral/tessellated surf surface.
+    const float surfTrainRuntimeMask = 0.0;
+    const float surfTrainBreakCue = 0.0;
+    const float surfTrainAerationCue = 0.0;
 
     const float4 wake = SampleWake(baseWorldXZ);
     const float wakeNormalStep = 0.65;
@@ -1666,11 +2494,12 @@ VSOutput VSOcean(VSInput input)
     const float heightCue = smoothstep(g_oceanWhitecap.z, max(g_oceanWhitecap.w, g_oceanWhitecap.z + 0.001), abs(heightDelta));
     const float wakeFoam = saturate(wake.g + WakeTurbulence(wake) * 0.42);
     const float keyWestAppearance = step(0.5, g_oceanAppearanceParams.x);
+    const float combinedBreakerCue = saturate(max(breakerCue, surfTrainBreakCue));
     const float whitecap = saturate(max(
-        max(slopeCue * heightCue, breakerCue) * lerp(1.0, 0.82, keyWestAppearance),
+        max(slopeCue * heightCue, combinedBreakerCue) * lerp(1.0, 0.82, keyWestAppearance),
         wakeFoam));
 
-    const float waveScale = max(g_oceanProfile.z, 0.25);
+    const float waveScale = surfWaveScale;
     const float heightAboveMean = height - g_oceanProfile.x;
     const float heightBand = saturate(heightAboveMean / waveScale * 0.62 + 0.50);
     const float slopeBand = smoothstep(0.05, 0.58, totalSlope);
@@ -1678,6 +2507,7 @@ VSOutput VSOcean(VSInput input)
         smoothstep(0.06, 0.38, totalSlope);
     const float troughCue = smoothstep(0.02, waveScale * 0.40, -heightAboveMean) *
         (0.42 + 0.58 * slopeBand);
+    const float surfAeration = surfTrainAerationCue;
     const float3 world = float3(worldXZ.x, height, worldXZ.y);
     const float3 openBaseColor =
         OpenOceanBaseColor(heightAboveMean, totalSlope, crestCue, troughCue, heightBand, slopeBand);
@@ -1694,7 +2524,138 @@ VSOutput VSOcean(VSInput input)
     output.waveSlope = totalSlope;
     output.crestCue = crestCue;
     output.troughCue = troughCue;
+    output.breakerCue = combinedBreakerCue;
+    output.aeration = surfAeration;
+    output.surfDomain = 0.0;
+    return output;
+}
+)";
+        shader += R"(
+
+// FEATURE: Coastline/StationarySurfDomain
+// ENTRY: VSSurfDomain
+// DATA: absolute world-space surf ribbon, route SDF/depth, global time.
+float4 OceanWaveHeightSlope(float2 worldXZ, float viewDistance);
+
+VSOutput VSSurfDomain(VSInput input)
+{
+    const float time = g_oceanCenterDomainTimeCount.z;
+    const float2 baseWorldXZ = input.position.xz;
+    const float surfKeyWestAppearance = step(0.5, g_oceanAppearanceParams.x);
+
+    bool inRoute = false;
+    const float4 route = RouteMapData(baseWorldXZ, inRoute);
+    const float routeInfluence = (inRoute ? 1.0 : 0.0) * surfKeyWestAppearance;
+    const float depth = max(RouteDerivedWaterDepthMeters(route), 0.05);
+    const float shoreDistance = RouteSignedShoreDistanceMeters(route);
+    const float2 shoreNormal = routeInfluence > 0.5 ? RouteSdfNormal(baseWorldXZ) : float2(0.0, 1.0);
+
+    const float surfDepthMask =
+        smoothstep(kSurfDomainDepthEnter, kSurfDomainDepthFull, depth) *
+        (1.0 - smoothstep(kSurfDomainDepthFadeStart, kSurfDomainDepthFadeEnd, depth));
+    const float surfSdfMask =
+        smoothstep(kSurfDomainSdfOffshoreEnter, kSurfDomainSdfOffshoreFull, shoreDistance) *
+        (1.0 - smoothstep(kSurfDomainSdfLandFadeStart, kSurfDomainSdfLandFadeEnd, shoreDistance));
+    const float surfMask = routeInfluence * surfDepthMask * surfSdfMask;
+    const float waveScale = max(g_oceanProfile.z, 0.25);
+
+    // BuildSurfDomainMesh bakes the finite-depth solution into otherwise unused
+    // vertex channels: normal.xz=Snell-refracted direction, normal.y=k,
+    // color=wave height/breaking/whitewater/setup, uv.x=integrated phase.
+    const float2 waveDirection = length(input.normal.xz) > 0.001
+        ? normalize(input.normal.xz)
+        : shoreNormal;
+    const float localK = max(input.normal.y, 0.001);
+    const float waveHeight = max(input.color.r, 0.0);
+    const float breakingEnergy = saturate(input.color.g);
+    const float whitewaterEnergy = saturate(input.color.b);
+    const float setupMeters = max(input.color.a, 0.0);
+    const float theta = input.uv.x - g_nearShoreParams.x * time;
+    const float s = sin(theta);
+    const float c = cos(theta);
+    const float groupTheta =
+        theta * 0.27 +
+        sin(baseWorldXZ.x * 0.009 + baseWorldXZ.y * 0.004) * 0.85;
+    const float groupEnvelope =
+        0.08 + 0.92 * smoothstep(-0.10, 0.62, sin(groupTheta));
+    const float positive = saturate(s);
+    const float crest = positive * positive * positive;
+    const float lip = crest * positive;
+    const float crestCore = smoothstep(0.42, 0.78, crest);
+
+    const float amplitude = waveHeight * 0.5 * surfMask * sqrt(groupEnvelope);
+    const float shallowNonlinearity = 1.0 - smoothstep(0.10, 1.10, localK * depth);
+    const float secondHarmonic =
+        min(amplitude * (0.06 + shallowNonlinearity * 0.20), amplitude * 0.28);
+    const float sin2 = sin(theta * 2.0);
+    const float cos2 = cos(theta * 2.0);
+    const float breakerLift = amplitude * breakingEnergy * lip * 0.42;
+    const float heightDelta =
+        setupMeters * surfMask +
+        amplitude * s -
+        secondHarmonic * cos2 +
+        breakerLift;
+    const float crestPitch =
+        amplitude * breakingEnergy * lip * 0.82;
+    const float2 worldXZ = baseWorldXZ + waveDirection * crestPitch;
+
+    const float slopeCross =
+        localK *
+        (amplitude * c +
+         2.0 * secondHarmonic * sin2 +
+         amplitude * breakingEnergy * 1.68 * crest * c);
+    const float totalSlope = abs(slopeCross);
+    const float3 normal = normalize(float3(
+        -slopeCross * waveDirection.x,
+        1.0,
+        -slopeCross * waveDirection.y));
+
+    const float height = g_oceanProfile.x + heightDelta;
+    const float breakerCue =
+        surfMask *
+        breakingEnergy *
+        crestCore *
+        groupEnvelope;
+    // Whitewater is downstream memory of resolved energy loss. It survives
+    // behind a crest and decays with travel time in the CPU precomputation.
+    const float surfZoneAeration =
+        surfMask *
+        whitewaterEnergy *
+        (0.20 + 0.80 * groupEnvelope) *
+        (0.12 + 0.30 * positive + 0.20 * crestCore);
+    const float aeration =
+        saturate(
+            surfZoneAeration +
+            breakerCue * (0.88 + lip * 0.62));
+
+    const float heightBand = saturate(heightDelta / waveScale * 0.62 + 0.50);
+    const float slopeBand = smoothstep(0.04, 0.46, totalSlope);
+    const float crestCue =
+        smoothstep(0.025, waveScale * 0.20, heightDelta) *
+        smoothstep(0.045, 0.34, totalSlope);
+    const float troughCue =
+        smoothstep(0.025, waveScale * 0.32, -heightDelta) *
+        (0.35 + 0.65 * slopeBand);
+    const float3 world = float3(worldXZ.x, height, worldXZ.y);
+    const float3 baseColor = KeyWestBaseColor(worldXZ, heightDelta, totalSlope);
+
+    VSOutput output;
+    output.position = mul(float4(world, 1.0), g_worldToClip);
+    output.normal = normal;
+    output.color = float4(baseColor, 1.0);
+    output.worldPosition = world;
+    output.uv = input.uv;
+    output.foam = saturate(
+        breakerCue * 1.28 +
+        whitewaterEnergy * surfMask *
+            (0.10 + 0.90 * groupEnvelope) *
+            (0.12 + crestCore * 0.50));
+    output.waveSlope = totalSlope;
+    output.crestCue = crestCue;
+    output.troughCue = troughCue;
     output.breakerCue = breakerCue;
+    output.aeration = aeration;
+    output.surfDomain = surfMask;
     return output;
 }
 )";
@@ -1770,6 +2731,8 @@ float4 OceanWaveHeightSlope(float2 worldXZ, float viewDistance)
     const float jacobianBreak = saturate(1.0 - smoothstep(0.22, 0.76, rawJacobian));
     return float4(heightDelta, dhdx, dhdz, jacobianBreak);
 }
+)";
+        shader += R"(
 
 float2 WakeDisplacementSlope(float2 worldXZ)
 {
@@ -1809,6 +2772,8 @@ float WaterColumnDepthMeters(VSOutput input)
 
 float4 PSOcean(VSOutput input) : SV_Target
 {
+    // FEATURE: OceanRendering/PSOcean
+    // ENTRY: route water volume, SDF shore foam, churn occlusion, final alpha stack.
     const float time = g_oceanCenterDomainTimeCount.z;
     const float keyWestAppearance = step(0.5, g_oceanAppearanceParams.x);
     const float openAppearance = 1.0 - keyWestAppearance;
@@ -1818,16 +2783,51 @@ float4 PSOcean(VSOutput input) : SV_Target
     clip(0.5 - WakeHullMask(wake));
     bool inRoute = false;
     const float4 routeData = RouteMapData(input.worldPosition.xz, inRoute);
-    const float routeInfluence = inRoute ? 1.0 : 0.0;
-    clip(lerp(1.0, 0.52 - routeData.g, routeInfluence));
+    const float routeMaskInfluence = inRoute ? 1.0 : 0.0;
+    const float routeInfluence = routeMaskInfluence * keyWestAppearance;
+    const float routeShoreDistanceMeters = RouteSignedShoreDistanceMeters(routeData);
+    const float routeTerrainHeightMeters = RouteTerrainHeightRelativeToSeaMeters(routeData);
+    RouteSwashState routeSwash = EvaluateRouteSwash(
+        input.worldPosition.xz,
+        routeShoreDistanceMeters,
+        routeTerrainHeightMeters,
+        RouteFoamWetnessMask(routeData),
+        waveScale,
+        time,
+        routeMaskInfluence);
+    const float routeWaterCoverage = routeSwash.waterCoverage;
+    const float routeStaticSurfRenderCoverage =
+        lerp(
+            1.0,
+            1.0 - smoothstep(5.50, 8.50, routeShoreDistanceMeters),
+            routeInfluence);
+    const float routeThinWaterCoverage =
+        max(routeWaterCoverage, routeInfluence * routeSwash.thinSheet * 0.075);
+    clip(max(routeThinWaterCoverage, routeStaticSurfRenderCoverage * 0.050) - 0.0005);
+    if (g_oceanVisualDebugParams.y > 0.5 && routeInfluence > 0.5) {
+        return float4(RouteCoastDebugColor(routeShoreDistanceMeters), 1.0);
+    }
+    const float routeFoamCoverage = routeSwash.foamCoverage;
+    const float routeDepthForSurfaceMeters = max(RouteDerivedWaterDepthMeters(routeData), 0.03);
+    const float routeShoalSwellWeight =
+        lerp(1.0, saturate(routeDepthForSurfaceMeters / 4.0), routeInfluence);
+    const float routeShallowRippleBoost = routeInfluence * (1.0 - routeShoalSwellWeight);
+    float2 routeShoreNormal = float2(0.0, 1.0);
+    [branch]
+    if (routeMaskInfluence > 0.5) {
+        routeShoreNormal = RouteSdfNormal(input.worldPosition.xz);
+    }
+    const float2 routeShoreTangent = float2(-routeShoreNormal.y, routeShoreNormal.x);
     const float flatten = saturate(wake.b);
     const float3 cameraVector = g_cameraPosition.xyz - input.worldPosition;
     const float viewDistance = length(cameraVector);
     const float4 ambientWave = OceanWaveHeightSlope(input.worldPosition.xz, viewDistance);
     const float ambientScale = 1.0 - flatten * 0.96;
+    const float2 swellSlope = ambientWave.yz * ambientScale;
+    const float2 wakeSlope = WakeDisplacementSlope(input.worldPosition.xz);
     const float2 baseSlope =
-        ambientWave.yz * ambientScale +
-        WakeDisplacementSlope(input.worldPosition.xz);
+        swellSlope * routeShoalSwellWeight +
+        wakeSlope;
     const float pixelWaveSlope = length(baseSlope);
     const float pixelHeightAboveMean = ambientWave.x * ambientScale + wake.r;
     const float pixelHeightBand = saturate(pixelHeightAboveMean / waveScale * 0.62 + 0.50);
@@ -1839,28 +2839,170 @@ float4 PSOcean(VSOutput input) : SV_Target
         saturate(max(input.breakerCue, ambientWave.w)) *
         smoothstep(0.045, 0.26, pixelWaveSlope) *
         lerp(1.0, 0.80, keyWestAppearance);
+    const float routeShallowPotential =
+        1.0 - smoothstep(0.40, 4.00, routeDepthForSurfaceMeters);
+    const float routeShoreEnergyBand =
+        smoothstep(-5.0, -1.0, routeShoreDistanceMeters) *
+        (1.0 - smoothstep(0.0, 1.5, routeShoreDistanceMeters));
+    const float stationarySurfDomainPresent =
+        routeInfluence *
+        routeWaterCoverage *
+        smoothstep(0.002, 0.025, saturate(input.surfDomain));
+    const float routeSurfOwnershipMask =
+        step(0.001, g_nearShoreParams.w) *
+        routeInfluence *
+        routeWaterCoverage *
+        smoothstep(kSurfDomainDepthEnter, kSurfDomainDepthFull, routeDepthForSurfaceMeters) *
+        (1.0 - smoothstep(kSurfDomainDepthFadeStart, kSurfDomainDepthFadeEnd, routeDepthForSurfaceMeters)) *
+        smoothstep(kSurfDomainSdfOffshoreEnter, kSurfDomainSdfOffshoreFull, routeShoreDistanceMeters) *
+        (1.0 - smoothstep(kSurfDomainSdfLandFadeStart, kSurfDomainSdfLandFadeEnd, routeShoreDistanceMeters));
+    const float movingGridSurfSuppression =
+        routeSurfOwnershipMask *
+        (1.0 - saturate(input.surfDomain));
+    const float routeVertexAeration =
+        stationarySurfDomainPresent *
+        saturate(input.aeration);
+    const float routeVertexBreaker =
+        stationarySurfDomainPresent *
+        saturate(input.breakerCue);
+    const float routeAerationVisual =
+        routeInfluence *
+        routeWaterCoverage *
+        smoothstep(0.045, 0.32, routeVertexAeration);
+    const float routeAerationPlunge =
+        routeInfluence *
+        routeWaterCoverage *
+        smoothstep(0.36, 0.78, routeVertexAeration);
+    const float routeAerationOcclusion =
+        routeInfluence *
+        routeWaterCoverage *
+        saturate(routeVertexAeration * 0.22 + routeAerationPlunge * 0.62);
+    const float routeStationarySurfEvent =
+        smoothstep(0.030, 0.32, routeVertexBreaker);
+    const float routeStationarySurfEnergy =
+        saturate(routeVertexBreaker * 2.65 + routeAerationPlunge * 0.85);
+    const float routeBreakingCue =
+        saturate(routeStationarySurfEnergy * 1.15);
+    const float routeSurfZoneKineticEnergy =
+        stationarySurfDomainPresent *
+        routeWaterCoverage *
+        routeShallowPotential *
+        smoothstep(0.035, 0.24, routeVertexAeration) *
+        (0.45 + 0.55 * saturate(routeVertexBreaker * 2.0 + routeAerationPlunge));
+    const float routeWaveEnergy =
+        routeInfluence * routeShallowPotential *
+        saturate(routeShoreEnergyBand * routeBreakingCue + routeSurfZoneKineticEnergy * 0.68);
+    const float routeWaveEnergyGate = smoothstep(0.035, 0.20, routeWaveEnergy);
+    const float routeWaveHeightProxy =
+        max(abs(pixelHeightAboveMean) * 1.55, waveScale * (0.20 + pixelCrestCue * 0.48));
+    const float routeHeightDepthRatio =
+        routeWaveHeightProxy / max(routeDepthForSurfaceMeters, 0.22);
+    const float routeHeightDepthBreak =
+        routeInfluence *
+        routeShoreEnergyBand *
+        routeShallowPotential *
+        routeStationarySurfEvent *
+        smoothstep(0.58, 0.86, routeHeightDepthRatio);
+    const float routeFrontFaceInland =
+        routeInfluence * smoothstep(0.010, 0.180, dot(-baseSlope, routeShoreNormal));
+    const float routeFrontFaceOpposite =
+        routeInfluence * smoothstep(0.010, 0.180, dot(baseSlope, routeShoreNormal));
+    const float routeFrontFaceBias =
+        saturate(routeFrontFaceInland + routeFrontFaceOpposite * 0.18);
+    const float routeShoreBreakActivity =
+        saturate(max(
+                routeWaveEnergyGate,
+                max(routeHeightDepthBreak, routeStationarySurfEnergy) *
+                    lerp(0.38, 1.0, routeFrontFaceBias)));
     const float pixelTroughCue =
         smoothstep(0.02, waveScale * 0.40, -pixelHeightAboveMean) *
         (0.42 + 0.58 * pixelSlopeBand);
     const float distanceDetailFade =
         1.0 - smoothstep(g_oceanFogParams.z, max(g_oceanFogParams.w, g_oceanFogParams.z + 1.0), viewDistance);
     const float microDistanceFade = distanceDetailFade;
-    const float2 capillarySlope = CapillaryNormalSlope(input.worldPosition.xz, time);
+    const float ambientDetail = smoothstep(0.03, 0.18, g_oceanProfile.z);
+    const float squallMask = SquallWeatherMask(input.worldPosition.xz, time);
+    const float squallSeaBlend = smoothstep(0.08, 1.15, waveScale);
+    const float squallVisual =
+        saturate(squallMask * 1.35) *
+        lerp(0.45, 1.0, squallSeaBlend) *
+        lerp(0.65, 1.0, microDistanceFade);
+    const float2 capillarySlope = CapillaryNormalSlope(input.worldPosition.xz, time) * ambientDetail;
     const float2 openRippleSlope =
         OpenOceanRippleSlope(input.worldPosition.xz, time) *
         openAppearance *
+        ambientDetail *
         lerp(0.03, 0.30, openDetailStrength) *
         lerp(0.10, 1.0, microDistanceFade);
-    const float2 detailSlope =
-        openRippleSlope +
+    const float2 squallStreakSlope =
+        SquallWindStreakSlope(input.worldPosition.xz, time) *
+        squallVisual *
+        ambientDetail *
+        lerp(0.35, 1.0, microDistanceFade);
+    const float routeShallowMicro =
+        routeInfluence *
+        (1.0 - smoothstep(0.10, 4.00, routeDepthForSurfaceMeters)) *
+        (1.0 - saturate(routeSwash.thinSheet * 0.18 + routeSwash.swashFoamBand * 0.12)) *
+        lerp(0.28, 1.0, microDistanceFade) *
+        lerp(0.90, 1.65, routeShallowRippleBoost) *
+        lerp(0.45, 1.0, routeShoreBreakActivity);
+    const float openShallowMicro =
+        keyWestAppearance *
+        (1.0 - routeInfluence) *
+        (1.0 - smoothstep(0.50, 5.5, KeyWestDepthMeters(input.worldPosition.xz))) *
+        lerp(0.12, 0.72, microDistanceFade);
+    const float shallowMicroStrength =
+        ambientDetail *
+        saturate(routeShallowMicro + openShallowMicro) *
+        (1.0 - saturate(squallVisual * 0.34));
+    const float2 shallowMicroSlope =
+        ShallowMicroRippleSlope(input.worldPosition.xz, time, shallowMicroStrength);
+    const float shoreRipplePhaseA =
+        dot(input.worldPosition.xz, routeShoreTangent) * 16.5 -
+        routeShoreDistanceMeters * 2.4 -
+        time * 5.8 +
+        ValueNoise(input.worldPosition.xz * 0.24 + time * 0.12) * 2.6;
+    const float shoreRipplePhaseB =
+        dot(input.worldPosition.xz, routeShoreTangent) * 32.0 +
+        routeShoreDistanceMeters * 3.8 +
+        time * 8.4 +
+        ValueNoise(input.worldPosition.xz * 0.62 - time * 0.18 + 17.0) * 1.7;
+    const float shoreRippleEnergy =
+        routeShoreBreakActivity;
+    const float2 shoreAlignedRippleSlope =
+        (routeShoreTangent * cos(shoreRipplePhaseA) * 0.048 +
+         routeShoreNormal * cos(shoreRipplePhaseB) * 0.021) *
+        routeShallowMicro *
+        (1.0 + shoreRippleEnergy * 1.25) *
+        (1.0 - saturate(routeFoamCoverage * 0.72));
+    const float2 openDetailSlope =
+        openRippleSlope * (1.0 + squallVisual * 2.15) +
         capillarySlope *
         lerp(0.24, lerp(0.10, 0.58, openDetailStrength), openAppearance) *
-        lerp(0.18, 1.0, microDistanceFade);
-    const float3 normal = normalize(float3(
-        -(baseSlope.x + detailSlope.x),
+        lerp(0.18, 1.0, microDistanceFade) *
+        (1.0 + squallVisual * 1.10) +
+        squallStreakSlope * 1.85;
+    const float2 shallowRippleSlope =
+        (shallowMicroSlope + shoreAlignedRippleSlope) *
+        lerp(1.0, 1.75, routeShallowRippleBoost);
+    const float2 detailSlope = openDetailSlope + shallowRippleSlope;
+    const float3 baseNormal = normalize(float3(
+        -(baseSlope.x + openDetailSlope.x),
         1.0,
-        -(baseSlope.y + detailSlope.y)));
+        -(baseSlope.y + openDetailSlope.y)));
+    const float3 shallowNormal = normalize(float3(
+        -shallowRippleSlope.x,
+        1.0,
+        -shallowRippleSlope.y));
+    const float shallowNormalBlend =
+        saturate(routeShallowMicro * 1.35 + openShallowMicro * 0.65);
+    const float3 normal = normalize(float3(
+        baseNormal.x + shallowNormal.x * shallowNormalBlend,
+        baseNormal.y * lerp(1.0, max(shallowNormal.y, 0.35), shallowNormalBlend),
+        baseNormal.z + shallowNormal.z * shallowNormalBlend));
 
+)";
+        shader += R"(
     const float3 viewDirection = normalize(cameraVector);
     const float3 cameraToPixel = -viewDirection;
     const float3 lightDirection = normalize(g_sunDirectionIntensity.xyz);
@@ -1878,6 +3020,10 @@ float4 PSOcean(VSOutput input) : SV_Target
     const float roughness = max(baseRoughness, lerp(0.075, 0.54, normalVariance));
     const float3 f0 = float3(0.020, 0.020, 0.020);
     const float3 fresnel = FresnelSchlick(nDotV, f0);
+    const float grazingFresnel = pow(saturate(1.0 - nDotV), 4.6);
+    const float3 surfaceFresnel = saturate(
+        fresnel * 1.18 +
+        grazingFresnel * float3(0.12, 0.15, 0.18) * lerp(0.65, 1.0, keyWestAppearance));
     const float d = GgxDistribution(nDotH, roughness);
     const float g = GgxGeometrySmith(nDotV, nDotL, roughness);
     const float3 sunFresnel = FresnelSchlick(vDotH, f0);
@@ -1888,6 +3034,7 @@ float4 PSOcean(VSOutput input) : SV_Target
             nDotL *
             sunColor *
             glintStrength *
+            (1.0 + shallowMicroStrength * 0.72) *
             specularOverdrive *
             sunIntensity,
             float3(12.0, 10.0, 7.0)) *
@@ -1902,17 +3049,98 @@ float4 PSOcean(VSOutput input) : SV_Target
         smoothstep(0.62, 0.88, pixelHeightBand) *
         (0.30 + 0.70 * smoothstep(0.035, 0.28, pixelWaveSlope)) *
         lerp(0.76, 0.54, keyWestAppearance);
+    const float squallWhitecap =
+        SquallFoamStreakMask(input.worldPosition.xz, time) *
+        squallVisual *
+        smoothstep(0.025, 0.18, pixelWaveSlope) *
+        saturate(pixelCrestCue * 0.82 + pixelBreakerCue * 0.44 + smoothstep(0.48, 0.80, pixelHeightBand) * 0.42);
+    if (g_oceanVisualDebugParams.x > 0.5) {
+        if (routeInfluence > 0.5) {
+            const float surfDebugDomain = saturate(input.surfDomain);
+            return float4(
+                saturate(routeVertexBreaker * 2.0),
+                saturate(routeVertexAeration * 2.0 + surfDebugDomain * 0.16),
+                saturate(max(routeStationarySurfEvent, surfDebugDomain * 0.32)),
+                1.0);
+        }
+        const float3 calmDebug = float3(0.015, 0.035, 0.070);
+        const float3 squallDebug = float3(1.000, 0.840, 0.080);
+        const float3 crestDebug = float3(1.000, 1.000, 1.000);
+        return float4(
+            lerp(lerp(calmDebug, squallDebug, squallVisual), crestDebug, saturate(squallWhitecap * 1.8)),
+            1.0);
+    }
     const float crestFoam = saturate(max(
-        max(max(input.foam * lerp(0.25, 1.0, keyWestAppearance), slopeFoam), crestLineFoam),
+        max(max(max(input.foam * lerp(0.25, 1.0, keyWestAppearance), slopeFoam), crestLineFoam), squallWhitecap),
         pixelBreakerCue * 1.18));
-    const float rawFoam = saturate(max(wakeFoam, crestFoam));
+    const float gatedWakeFoam = wakeFoam * routeWaterCoverage;
+    const float routeCrestFoamCoverage =
+        lerp(1.0, saturate(routeFoamCoverage * routeStationarySurfEvent), routeInfluence);
+    const float gatedCrestFoam = crestFoam * routeCrestFoamCoverage;
+    const float rawFoam = saturate(max(gatedWakeFoam, gatedCrestFoam));
     const float farFoamFade = lerp(0.18, 1.0, distanceDetailFade);
-    const float wakeFoamMask = FoamBreakupMask(input.worldPosition.xz, time, wakeFoam * farFoamFade);
-    const float crestFoamMask = FoamBreakupMask(input.worldPosition.xz * 1.17 + 23.0, time * 1.13, crestFoam * farFoamFade);
+    const float wakeFoamMask = FoamBreakupMask(input.worldPosition.xz, time, gatedWakeFoam * farFoamFade);
+    const float crestFoamMask = FoamBreakupMask(input.worldPosition.xz * 1.17 + 23.0, time * 1.13, gatedCrestFoam * farFoamFade);
+    // FEATURE: Coastline/StationarySurfDomain
+    // Offshore/inner-surf whitewater must be a consequence of the stationary
+    // breaker/aeration state. The legacy route-distance foam ring stays disabled;
+    // only the later Stockdon-scaled, time-varying swash front may add waterline
+    // foam after this crest-driven layer.
+    const float stationarySurfU = dot(input.worldPosition.xz, routeShoreTangent);
+    // Use VSSurfDomain interpolators as the only crest gate. Reconstructing a
+    // separate sine phase in PSOcean desynchronizes foam from the displaced
+    // surf geometry and brings back the static shoreline-paint failure mode.
+    const float stationarySurfCrestGate =
+        stationarySurfDomainPresent *
+        saturate(input.foam * 0.78 + routeVertexBreaker * 1.22 + routeAerationPlunge * 0.36);
+    const float2 stationarySurfFoamUv =
+        float2(
+            input.uv.x * kSurfFoamPhaseToCycles -
+                time * g_nearShoreParams.x * kSurfFoamPhaseToCycles * kSurfFoamAdvectionPhaseRatio,
+            stationarySurfU * kSurfFoamShoreUvScale);
+    const float stationarySurfFoamNoise =
+        ValueNoise(stationarySurfFoamUv) * 0.46 +
+        ValueNoise(stationarySurfFoamUv * float2(2.4, 1.7) + float2(-time * 0.12, time * 0.06) + 37.0) * 0.36 +
+        ValueNoise(stationarySurfFoamUv * float2(5.2, 3.1) + 91.0) * 0.18;
+    const float stationarySurfFoamAa = max(fwidth(stationarySurfFoamNoise), 0.018);
+    const float stationarySurfLace =
+        smoothstep(0.50 - stationarySurfFoamAa, 0.72 + stationarySurfFoamAa, stationarySurfFoamNoise) *
+        stationarySurfCrestGate;
+    const float routePlungeFoamDensity =
+        routeInfluence *
+        routeWaterCoverage *
+        stationarySurfCrestGate *
+        saturate(routeVertexBreaker * (0.95 + routeAerationPlunge * 1.20)) *
+        lerp(0.55, 1.0, routeFrontFaceBias) *
+        lerp(0.12, 1.0, stationarySurfLace);
+    const float routeResidualFoamDensity =
+        stationarySurfLace *
+        routeWaterCoverage *
+        smoothstep(0.12, 0.56, saturate(routeVertexAeration + routeVertexBreaker * 0.35)) *
+        0.46;
+    const float routeSwashFrontFoamDensity =
+        step(0.001, g_nearShoreParams.w) *
+        routeInfluence *
+        routeWaterCoverage *
+        routeSwash.swashFoamBand *
+        (0.08 + routeSwash.lace * 0.30) *
+        (0.35 + routeSwash.pulse * 0.65);
+    const float routeVisualFoamDensity =
+        saturate(
+            routePlungeFoamDensity +
+            routeResidualFoamDensity +
+            routeSwashFrontFoamDensity) *
+        lerp(1.0, 0.86, routeInfluence);
+    const float routeCrestFoamMask = lerp(
+        crestFoamMask,
+        max(crestFoamMask * 0.12, routeVisualFoamDensity),
+        routeInfluence);
+    const float routeFoamSignal = saturate(rawFoam * farFoamFade + routeVisualFoamDensity * routeInfluence);
     const float foam = saturate(
-        max(wakeFoamMask, crestFoamMask * 0.98) *
-        smoothstep(0.010, 0.22, rawFoam * farFoamFade) +
-        crestLineFoam * 0.36 * farFoamFade);
+        max(wakeFoamMask, routeCrestFoamMask * 0.98) *
+        smoothstep(0.010, 0.22, routeFoamSignal) +
+        crestLineFoam * routeFoamCoverage * lerp(0.30, 0.045, routeInfluence) * farFoamFade +
+        routeVisualFoamDensity * lerp(0.22, 0.70, routeShoreBreakActivity));
 
     const float faceLight = smoothstep(0.12, 0.68, pixelWaveSlope) * nDotL;
     const float faceShadow = smoothstep(0.10, 0.54, pixelWaveSlope) * pow(saturate(1.0 - nDotL), 1.35);
@@ -1991,58 +3219,259 @@ float4 PSOcean(VSOutput input) : SV_Target
         pixelCrestCue * float3(0.045, 0.130, 0.090) +
         g_subsurfaceColorStrength.rgb * (scatter * 0.72 + troughScatter * 0.45));
 
-    const float routeDepthMeters = max(routeData.r, 0.03);
+    const float routeDepthMeters = max(RouteDerivedWaterDepthMeters(routeData), 0.03);
+    const float routeSurfaceGapMeters =
+        (input.worldPosition.y - g_oceanProfile.x) - routeTerrainHeightMeters;
+    const float routeStrictEdgeFade = saturate(max(routeSurfaceGapMeters, 0.0) / 0.50);
+    const float routeDepthSoftness = lerp(
+        1.0,
+        saturate(
+            smoothstep(-0.04, 0.42, routeSurfaceGapMeters) * 0.72 +
+            routeSwash.thinSheet * 0.28),
+        routeInfluence);
+    routeSwash.depthSoftness = routeDepthSoftness;
     float3 routeWater = RouteMapBaseColor(routeData, pixelHeightAboveMean, pixelWaveSlope);
-    routeWater = saturate(routeWater * (0.78 + 0.38 * nDotL));
-    routeWater = lerp(routeWater, g_keyWestDeepColor.rgb * 0.78, saturate(pixelTroughCue * 0.18 + faceShadow * 0.10));
+    routeWater = saturate(routeWater * (0.70 + 0.34 * nDotL));
+    routeWater = lerp(routeWater, g_keyWestDeepColor.rgb * 0.84, saturate(pixelTroughCue * 0.18 + faceShadow * 0.10));
     {
-        const float shallowRoute = 1.0 - smoothstep(0.60, 6.00, routeDepthMeters);
-        const float shoreRoute = routeData.a * (1.0 - smoothstep(2.50, 8.00, routeDepthMeters));
-        const float3 shallowLens = float3(0.08, 0.85, 0.78);
-        const float3 deepLens = g_keyWestDeepColor.rgb * 0.92;
-        const float3 routeLens = lerp(shallowLens, deepLens, smoothstep(0.80, 8.50, routeDepthMeters));
-        routeWater = lerp(routeWater, routeLens, saturate(shallowRoute * 0.46 + shoreRoute * 0.18));
+        const float3 shallowRouteBlue = float3(0.100, 0.680, 0.760);
+        const float3 midRouteBlue = float3(0.020, 0.360, 0.540);
+        const float3 routeBlue = lerp(shallowRouteBlue, midRouteBlue, smoothstep(0.45, 5.50, routeDepthMeters));
+        routeWater = lerp(routeWater, routeBlue, 0.42);
     }
     routeWater = lerp(
         routeWater,
-        g_keyWestShallowColor.rgb * 1.13,
-        saturate(faceLight * 0.20 + pixelCrestCue * 0.12 + routeData.a * 0.10));
+        g_keyWestShallowColor.rgb * 0.78,
+        saturate(faceLight * 0.08 + pixelCrestCue * 0.05));
     routeWater = saturate(
         routeWater +
         pixelCrestCue * float3(0.040, 0.125, 0.086) +
         g_subsurfaceColorStrength.rgb * (scatter * 0.66 + troughScatter * 0.40));
+    const float sceneWaterColumnDepth = WaterColumnDepthMeters(input);
+    const float waterColumnDepth = lerp(sceneWaterColumnDepth, routeDepthMeters, routeInfluence * 0.98);
+    const float opticalVerticalDepth = max(
+        lerp(waterColumnDepth, routeDepthMeters, routeInfluence * 0.82),
+        0.03);
+    const float churnDepthWindow =
+        smoothstep(0.12, 0.45, routeDepthMeters) *
+        (1.0 - smoothstep(1.20, 2.10, routeDepthMeters));
+    const float churnNoise =
+        ValueNoise(input.worldPosition.xz * 1.95 + float2(time * 0.28, -time * 0.86) + 19.0) * 0.48 +
+        ValueNoise(input.worldPosition.xz * 5.40 + float2(-time * 0.74, -time * 1.35) + 47.0) * 0.34 +
+        ValueNoise(input.worldPosition.xz * 13.0 + float2(time * 1.25, -time * 2.10) + 83.0) * 0.18;
+    const float churnAa = max(fwidth(churnNoise), 0.018);
+    const float churnBreakup = smoothstep(0.42 - churnAa, 0.72 + churnAa, churnNoise);
+    const float surfDomainChurn =
+        stationarySurfDomainPresent *
+        routeWaterCoverage *
+        saturate(routeAerationPlunge * 0.65 + routeVertexBreaker * 0.55 + routeVertexAeration * 0.14) *
+        (0.18 + routeShallowPotential * 0.58) *
+        (0.60 + churnBreakup * 0.50);
+    const float routeChurn =
+        saturate(max(
+            routeWaveEnergy * (0.40 + churnBreakup * 0.75),
+            surfDomainChurn));
+    const float churnCoveragePre =
+        saturate(max(routeChurn * 0.75, routeAerationOcclusion));
+    const float routeFoamCoverageForOcclusion = saturate(routeVisualFoamDensity * 0.65);
+    const float wakeFoamCoverageForOcclusion = saturate(gatedWakeFoam * 0.35);
+    const float crestFoamCoverageForOcclusion = saturate(gatedCrestFoam * 0.22);
+    const float foamCoverageForOcclusion =
+        saturate(
+            routeFoamCoverageForOcclusion +
+            wakeFoamCoverageForOcclusion +
+            crestFoamCoverageForOcclusion);
+    const float surfaceCoveragePre =
+        saturate(churnCoveragePre + foamCoverageForOcclusion * (1.0 - churnCoveragePre));
+    const float bottomVisibilityScale = 1.0 - surfaceCoveragePre;
+    const float refractionVisibilityScale = 1.0 - surfaceCoveragePre;
+    const float3 routeBottomColor = RouteSdfSeabedColor(routeShoreDistanceMeters);
+    const float3 keyWestBottomColor = lerp(
+        g_keyWestSandColor.rgb,
+        g_keyWestGrassColor.rgb * 0.70,
+        KeyWestSeagrassBlend(input.worldPosition.xz));
+    const float3 opticalBottomColor = lerp(keyWestBottomColor, routeBottomColor, routeInfluence);
 
+)";
+        shader += R"(
     const float3 mappedWater = lerp(openWater, keyWestWater, keyWestAppearance);
-    const float3 refracted = lerp(mappedWater, routeWater, routeInfluence);
-    const float3 reflected = skyReflection;
-    const float3 water = max(
-        lerp(refracted, reflected, fresnel) +
-        sunSpecular * (0.20 + glitterBreakup * 0.82 * distanceDetailFade),
+    float3 refracted = lerp(mappedWater, routeWater, routeInfluence);
+    refracted *= lerp(1.0f, 0.38f, pixelTroughCue);
+    refracted = BeerLambertCoastalWater(
+        refracted,
+        opticalBottomColor,
+        waterColumnDepth,
+        opticalVerticalDepth,
+        saturate(routeVisualFoamDensity + routeChurn * 0.65 + rawFoam * 0.20),
+        bottomVisibilityScale,
+        nDotL,
+        keyWestAppearance,
+        routeInfluence);
+    const float refractionFoamShield = saturate(routeVisualFoamDensity + rawFoam * 0.22);
+    const float3 opaqueSceneRefraction = ScreenSpaceRefractedScene(
+        input.position.xy,
+        normal,
+        opticalVerticalDepth,
+        refractionFoamShield,
+        max(max(surfaceFresnel.r, surfaceFresnel.g), surfaceFresnel.b),
+        routeDepthSoftness,
+        routeInfluence);
+    const float3 sceneAbsorption = exp(-float3(0.38, 0.145, 0.052) * clamp(opticalVerticalDepth * 1.18, 0.02, 16.0));
+    const float3 refractedSceneColor = saturate(
+        opaqueSceneRefraction * sceneAbsorption +
+        g_keyWestShallowColor.rgb * (1.0 - sceneAbsorption) * float3(0.24, 0.44, 0.54));
+    const float routeNearShoreRefraction =
+        routeInfluence *
+        (1.0 - smoothstep(0.35, 2.40, abs(routeShoreDistanceMeters))) *
+        (1.0 - smoothstep(0.08, 1.15, routeDepthMeters));
+    const float refractionBlend =
+        keyWestAppearance *
+        (1.0 - saturate(refractionFoamShield * 1.25)) *
+        (1.0 - smoothstep(3.0, 9.0, opticalVerticalDepth)) *
+        (1.0 - saturate(max(max(surfaceFresnel.r, surfaceFresnel.g), surfaceFresnel.b) * 2.55)) *
+        lerp(0.22, 1.0, routeNearShoreRefraction) *
+        refractionVisibilityScale;
+    refracted = lerp(
+        refracted,
+        refractedSceneColor,
+        saturate(refractionBlend * lerp(0.14, 0.18, routeNearShoreRefraction)));
+    const float3 churnColor =
+        lerp(
+            lerp(float3(0.070, 0.500, 0.520), float3(0.760, 0.900, 0.840), churnBreakup),
+            float3(0.930, 0.970, 0.900),
+            routeAerationPlunge * 0.62) *
+        (0.58 + 0.42 * nDotL);
+    const float3 darkJadeTarget = float3(0.020f, 0.145f, 0.130f);
+    const float3 brightJadeTarget = float3(0.060f, 0.320f, 0.275f);
+    const float3 murkyCoastalJade = lerp(darkJadeTarget, brightJadeTarget, keyWestAppearance);
+    const float murkyDepthCue = smoothstep(4.0, 24.0, lerp(waterColumnDepth, routeDepthMeters, routeInfluence));
+    refracted = lerp(
+        refracted,
+        murkyCoastalJade,
+        saturate(0.16f + murkyDepthCue * 0.46f + squallVisual * 0.22f) *
+        lerp(1.0f, 0.72f, routeDepthSoftness * routeInfluence));
+    const float heavyCrestGlow = scatter * pow(pixelCrestCue, 2.4f) * 1.95f;
+    refracted += float3(0.035f, 0.150f, 0.125f) * heavyCrestGlow;
+    refracted = lerp(
+        refracted,
+        refracted * float3(0.40f, 0.54f, 0.58f),
+        saturate(squallVisual * (0.72f + pixelTroughCue * 0.36f)));
+    refracted += float3(0.055f, 0.080f, 0.070f) * squallWhitecap;
+    const float3 reflected =
+        lerp(skyReflection, murkyCoastalJade * (0.52f + 0.48f * nDotL), 0.32f) *
+        lerp(1.0f, 0.54f, squallVisual);
+    const float3 coastalFresnel = surfaceFresnel * lerp(0.74f, 0.42f, squallVisual);
+    const float3 waterBase = max(
+        lerp(refracted, reflected, coastalFresnel) +
+        sunSpecular * (0.12f + glitterBreakup * 0.46f * distanceDetailFade) * lerp(1.0f, 0.55f, squallVisual),
         0.0);
+    const float3 waterlineTint =
+        lerp(float3(0.030f, 0.460f, 0.520f), g_keyWestShallowColor.rgb * 0.78f, saturate(routeDepthMeters * 0.42f));
+    const float waterlineColorFade =
+        routeInfluence *
+        (1.0f - routeDepthSoftness) *
+        (1.0f - saturate(routeFoamCoverage * 0.85f));
+    const float3 water = lerp(waterBase, waterlineTint, waterlineColorFade * 0.06f);
     const float3 foamLight = saturate(g_ambientColor.rgb + g_sunColorSpecular.rgb * (0.28 + nDotL * 0.95) * sunIntensity);
     const float3 foamShadow = lerp(float3(0.58, 0.68, 0.72), float3(1.0, 0.96, 0.86), nDotL);
-    const float foamPorosity = saturate(max(wakeFoamMask, crestFoamMask));
+    const float foamPorosity = saturate(max(max(max(wakeFoamMask, crestFoamMask), routeVisualFoamDensity), routeChurn));
     const float3 openFoamColor =
-        saturate(float3(0.82, 0.94, 0.94) * foamLight * foamShadow * lerp(0.66, 1.06, foamPorosity));
+        saturate(float3(0.76, 0.90, 0.90) * foamLight * foamShadow * lerp(0.58, 0.94, foamPorosity));
     const float3 keyWestFoamColor =
-        saturate(float3(0.88, 0.97, 0.92) * foamLight * foamShadow * lerp(0.70, 1.08, foamPorosity));
+        saturate(float3(0.82, 0.94, 0.88) * foamLight * foamShadow * lerp(0.60, 0.96, foamPorosity));
     const float3 foamTint = lerp(openFoamColor, keyWestFoamColor, keyWestAppearance);
-    const float3 foamColor = lerp(water * 1.05, foamTint, lerp(0.58, 0.82, saturate(rawFoam)));
-    const float foamAlpha = saturate(foam * lerp(0.52, 0.90, saturate(rawFoam)) * lerp(0.62, 1.0, foamPorosity));
-    const float waterColumnDepth = WaterColumnDepthMeters(input);
+    const float3 diffuseFoamBase = saturate(float3(0.80, 0.90, 0.87) * foamLight * foamShadow);
+    const float3 foamColor =
+        lerp(
+            water * 0.76 + diffuseFoamBase * 0.24,
+            foamTint,
+            lerp(0.18, 0.48, saturate(max(max(rawFoam, routeVisualFoamDensity), routeChurn))));
+    const float3 shoreFoamColor =
+        saturate(lerp(foamColor, float3(0.90, 0.98, 0.94) * foamLight, routeVisualFoamDensity * 0.72));
+    const float foamDepthSoftness = lerp(
+        1.0,
+        saturate(routeDepthSoftness + routeFoamCoverage * 0.86),
+        routeInfluence);
+    const float routeFoamAlphaLimit = lerp(
+        1.0,
+        0.42,
+        routeInfluence * (1.0 - saturate(gatedWakeFoam * 1.8)));
+    const float foamAlpha = min(
+        routeFoamAlphaLimit,
+        saturate(
+        foam *
+        lerp(0.12, 0.32, saturate(max(rawFoam, routeVisualFoamDensity))) *
+        lerp(0.42, 0.72, foamPorosity) *
+        foamDepthSoftness +
+        routeVisualFoamDensity * lerp(0.18, 0.42, routeShoreBreakActivity) +
+        routeAerationPlunge * 0.28));
     const float shallowWaterAlpha = lerp(0.18, 0.92, smoothstep(0.16, 4.85, waterColumnDepth));
-    const float routeWaterAlpha = lerp(0.52, 0.96, smoothstep(0.20, 6.00, routeDepthMeters));
-    const float waterAlpha = lerp(lerp(1.0, shallowWaterAlpha, keyWestAppearance), routeWaterAlpha, routeInfluence);
-    const float finalAlpha = saturate(max(waterAlpha, foamAlpha));
+    const float routeVolumeAlpha = 1.0 - exp(-routeDepthMeters * 1.05);
+    const float routeWaterAlpha = lerp(0.48, 0.92, saturate(routeVolumeAlpha));
+    const float routeThinSheetAlpha = lerp(
+        1.0,
+        saturate(max(
+            routeDepthSoftness * lerp(0.68, 1.0, saturate(routeDepthMeters * 0.55 + routeSwash.breakerFoamBand * 0.85)),
+            routeSwash.thinSheet * lerp(0.18, 0.34, routeSwash.pulse))),
+        routeInfluence);
+    const float screenDepthEdgeFade = saturate(waterColumnDepth / 0.50);
+    const float baseStrictEdgeFade = lerp(
+        1.0,
+        lerp(screenDepthEdgeFade, routeStrictEdgeFade, routeInfluence),
+        keyWestAppearance);
+    const float offshoreTealHold =
+        routeInfluence *
+        (1.0 - smoothstep(-0.85, 0.10, routeShoreDistanceMeters)) *
+        routeWaterCoverage *
+        0.34;
+    const float strictEdgeFade = max(baseStrictEdgeFade, offshoreTealHold);
+    const float baseWaterAlpha =
+        lerp(lerp(1.0, shallowWaterAlpha, keyWestAppearance), routeWaterAlpha, routeInfluence) *
+        routeWaterCoverage *
+        routeThinSheetAlpha *
+        strictEdgeFade;
+    const float routeTealAlphaFloor =
+        routeInfluence *
+        routeWaterCoverage *
+        (1.0 - smoothstep(-0.12, 0.65, routeShoreDistanceMeters)) *
+        (0.56 + 0.34 * saturate(routeVolumeAlpha));
+    const float routeSwashAlphaFloor =
+        routeInfluence *
+        routeSwash.thinSheet *
+        smoothstep(-0.18, 0.26, routeShoreDistanceMeters) *
+        (0.18 + 0.24 * routeSwash.pulse) *
+        (1.0 - saturate(routeFoamCoverage * 0.36));
+    const float waterAlpha = max(max(baseWaterAlpha, routeTealAlphaFloor), routeSwashAlphaFloor);
+    const float wakeFoamVisualWeight =
+        saturate(gatedWakeFoam * 1.45) *
+        (1.0 - saturate(routeVisualFoamDensity + routeChurn));
+    const float3 wakeFoamColor =
+        lerp(water * 0.65 + foamColor * 0.35, foamColor, saturate(foamAlpha * 0.55));
+    const float3 shorelineFoamColor = lerp(foamColor, shoreFoamColor, routeVisualFoamDensity);
+    const float3 baseVisibleFoamColor = lerp(shorelineFoamColor, wakeFoamColor, wakeFoamVisualWeight);
+    const float3 visibleFoamColor =
+        saturate(lerp(baseVisibleFoamColor, float3(0.94, 0.985, 0.955) * foamLight, routeAerationPlunge * 0.28));
+    const float surfAerationCover = saturate(routeAerationVisual * 0.20 + routeAerationPlunge * 0.35);
+    const float3 surfZoneWater =
+        lerp(water, churnColor, surfAerationCover);
+    const float3 churnedWater = lerp(surfZoneWater, churnColor, churnCoveragePre);
+    const float3 coveredWater = lerp(churnedWater, visibleFoamColor, foamAlpha);
+    const float finalAlpha = saturate(waterAlpha * (1.0 - surfaceCoveragePre) + surfaceCoveragePre);
+    const float surfOwnershipAlphaScale =
+        saturate(1.0 - movingGridSurfSuppression);
     const float horizonFog =
         smoothstep(g_oceanFogParams.x, max(g_oceanFogParams.y, g_oceanFogParams.x + 1.0), viewDistance);
     const float verticalHaze =
         smoothstep(-0.02, 0.32, saturate((input.worldPosition.y - g_frameCameraPosition.y) * 0.008 + 0.18));
-    const float fog = saturate(horizonFog * lerp(1.08, 0.86, verticalHaze));
+    const float weatherFog = squallVisual * smoothstep(80.0, 850.0, viewDistance) * 0.30;
+    const float fog = saturate(horizonFog * lerp(1.08, 0.86, verticalHaze) + weatherFog);
     const float3 hazeDirection = normalize(input.worldPosition - g_frameCameraPosition.xyz);
-    const float3 hazeColor = lerp(g_skyHorizonColor.rgb, AnalyticalSky(hazeDirection), 0.42);
-    const float3 finalColor = lerp(lerp(water, foamColor, foamAlpha), hazeColor, fog);
-    const float opaqueFarAlpha = lerp(finalAlpha, 1.0, fog);
+    const float3 hazeColor = lerp(
+        lerp(g_skyHorizonColor.rgb, float3(0.52f, 0.60f, 0.60f), squallVisual * 0.36f),
+        AnalyticalSky(hazeDirection),
+        0.42);
+    const float3 finalColor = lerp(coveredWater, hazeColor, fog);
+    const float opaqueFarAlpha = lerp(finalAlpha * surfOwnershipAlphaScale, 1.0, fog);
     return float4(finalColor, opaqueFarAlpha);
 }
 )";
@@ -2053,20 +3482,22 @@ float4 PSOcean(VSOutput input) : SV_Target
 
 BoatWaterVfxProfile MakeCustomOceanBoatWaterVfxProfile() {
     BoatWaterVfxProfile profile;
-    profile.nearDetailedRange = 90.0f;
-    profile.midDetailedRange = 180.0f;
-    profile.farRange = 360.0f;
+    profile.nearDetailedRange = 130.0f;
+    profile.midDetailedRange = 240.0f;
+    profile.farRange = 440.0f;
     profile.lowLodWakeStartRange = 50.0f;
-    profile.maxFoamPatches = 48;
-    profile.maxSprayParticles = 192;
-    profile.maxRipplePatches = 24;
-    profile.maxFrameCommands = 56;
-    profile.bow.scale = 0.34f;
-    profile.wash.scale = 0.18f;
-    profile.propeller.scale = 0.22f;
-    profile.ripple.scale = 0.22f;
-    profile.dynamicFoam.scale = 0.16f;
-    profile.dynamicDisturbance.scale = 0.18f;
+    profile.maxFoamPatches = 192;
+    profile.maxSprayParticles = 448;
+    profile.maxRipplePatches = 64;
+    profile.maxFrameCommands = 160;
+    profile.bow.scale = 0.78f;
+    profile.wash.scale = 0.34f;
+    profile.propeller.scale = 0.52f;
+    profile.entry.scale = 1.06f;
+    profile.exit.scale = 0.42f;
+    profile.ripple.scale = 0.34f;
+    profile.dynamicFoam.scale = 0.22f;
+    profile.dynamicDisturbance.scale = 0.34f;
     return profile;
 }
 
@@ -2097,13 +3528,17 @@ private:
     void FixedStep();
     RouteSampleCpu SampleRouteCpu(const Vec3& worldPosition) const;
     Vec3 RouteShoreNormal(const Vec3& worldPosition) const;
+    Vec3 RouteTerrainNormal(const Vec3& worldPosition) const;
+    RouteLandSurfaceSample SampleRouteLandSurface(const Vec3& worldPosition) const;
     void ApplyRouteGrounding(float dt);
+    RenderedHullContact ComputeRenderedHullContact() const;
     void UpdateVfx(float dt);
     void EmitWaveCrestSpray(float dt);
     void EmitKelvinWakeSplats(float dt);
     void Render();
     void BuildOceanVertices();
     bool BuildTerrainMesh();
+    bool BuildSurfDomainMesh();
     bool BuildMangroveSystem();
     void BuildBoatVertices();
     void BuildSprayVertices();
@@ -2115,6 +3550,7 @@ private:
 
     bool CompileShader(const char* entryPoint, const char* target, ComPtr<ID3DBlob>& bytecode);
     bool CreateOceanNormalMap();
+    bool CreateSandDetailTexture();
     bool CreateRouteMapTexture();
     bool CreateDynamicBuffer(std::uint32_t byteSize, ComPtr<ID3D11Buffer>& buffer);
     bool CreateImmutableBuffer(
@@ -2155,6 +3591,7 @@ private:
     ComPtr<ID3D11VertexShader> mangroveVertexShader_;
     ComPtr<ID3D11PixelShader> mangrovePixelShader_;
     ComPtr<ID3D11VertexShader> oceanVertexShader_;
+    ComPtr<ID3D11VertexShader> surfDomainVertexShader_;
     ComPtr<ID3D11PixelShader> oceanPixelShader_;
     ComPtr<ID3D11VertexShader> postVertexShader_;
     ComPtr<ID3D11PixelShader> postPixelShader_;
@@ -2167,6 +3604,8 @@ private:
     ComPtr<ID3D11Buffer> minimapConstantsBuffer_;
     ComPtr<ID3D11Buffer> oceanVertexBuffer_;
     ComPtr<ID3D11Buffer> oceanIndexBuffer_;
+    ComPtr<ID3D11Buffer> surfDomainVertexBuffer_;
+    ComPtr<ID3D11Buffer> surfDomainIndexBuffer_;
     ComPtr<ID3D11Buffer> terrainVertexBuffer_;
     ComPtr<ID3D11Buffer> terrainIndexBuffer_;
     ComPtr<ID3D11Buffer> mangroveRootVertexBuffer_;
@@ -2175,6 +3614,9 @@ private:
     ComPtr<ID3D11Buffer> mangroveCanopyVertexBuffer_;
     ComPtr<ID3D11Buffer> mangroveCanopyIndexBuffer_;
     ComPtr<ID3D11Buffer> mangroveCanopyInstanceBuffer_;
+    ComPtr<ID3D11Buffer> palmVertexBuffer_;
+    ComPtr<ID3D11Buffer> palmIndexBuffer_;
+    ComPtr<ID3D11Buffer> palmInstanceBuffer_;
     ComPtr<ID3D11Buffer> boatVertexBuffer_;
     ComPtr<ID3D11Buffer> boatIndexBuffer_;
     ComPtr<ID3D11Buffer> sprayVertexBuffer_;
@@ -2182,6 +3624,8 @@ private:
     ComPtr<ID3D11ShaderResourceView> wakeSrv_;
     ComPtr<ID3D11Texture2D> oceanNormalTexture_;
     ComPtr<ID3D11ShaderResourceView> oceanNormalSrv_;
+    ComPtr<ID3D11Texture2D> sandDetailTexture_;
+    ComPtr<ID3D11ShaderResourceView> sandDetailSrv_;
     ComPtr<ID3D11ShaderResourceView> boatTextureSrv_;
     ComPtr<ID3D11Texture2D> routeMapTexture_;
     ComPtr<ID3D11ShaderResourceView> routeMapSrv_;
@@ -2203,16 +3647,22 @@ private:
     CustomOceanSurface ocean_{MakeCustomOceanProfile(CustomOceanPreset::MiamiModerate)};
 
     VisualMesh visualMesh_;
+    VisualMesh palmMesh_;
     std::vector<Vertex> oceanVertices_;
     std::vector<std::uint32_t> oceanIndices_;
+    std::vector<Vertex> surfDomainVertices_;
+    std::vector<std::uint32_t> surfDomainIndices_;
     std::vector<Vertex> terrainVertices_;
     std::vector<std::uint32_t> terrainIndices_;
     std::vector<Vertex> mangroveRootVertices_;
     std::vector<std::uint32_t> mangroveRootIndices_;
     std::vector<Vertex> mangroveCanopyVertices_;
     std::vector<std::uint32_t> mangroveCanopyIndices_;
+    std::vector<Vertex> palmVertices_;
+    std::vector<std::uint32_t> palmIndices_;
     std::vector<MangroveInstance> mangroveRootInstances_;
     std::vector<MangroveInstance> mangroveCanopyInstances_;
+    std::vector<MangroveInstance> palmInstances_;
     std::vector<Vertex> boatVertices_;
     std::vector<std::uint32_t> boatIndices_;
     std::vector<Vertex> sprayVertices_;
@@ -2230,6 +3680,12 @@ private:
     int fpsFrames_ = 0;
     float fps_ = 0.0f;
     float wakeSplatDistance_ = 0.0f;
+    float liveHullContact01_ = 0.0f;
+    float liveHullAftContact01_ = 0.0f;
+    float liveHullMidContact01_ = 0.0f;
+    float liveHullForeContact01_ = 0.0f;
+    bool squallDebugView_ = false;
+    bool coastlineDebugView_ = false;
     std::uint32_t rngState_ = 0xB0475EEDu;
 
     CameraMode cameraMode_ = CameraMode::SideInspect;
@@ -2440,6 +3896,7 @@ bool CustomOceanApp::CreatePipeline() {
     ComPtr<ID3DBlob> mangroveVs;
     ComPtr<ID3DBlob> mangrovePs;
     ComPtr<ID3DBlob> oceanVs;
+    ComPtr<ID3DBlob> surfDomainVs;
     ComPtr<ID3DBlob> oceanPs;
     ComPtr<ID3DBlob> postVs;
     ComPtr<ID3DBlob> postPs;
@@ -2455,6 +3912,7 @@ bool CustomOceanApp::CreatePipeline() {
         !CompileShader("VSMangrove", "vs_5_0", mangroveVs) ||
         !CompileShader("PSMangrove", "ps_5_0", mangrovePs) ||
         !CompileShader("VSOcean", "vs_5_0", oceanVs) ||
+        !CompileShader("VSSurfDomain", "vs_5_0", surfDomainVs) ||
         !CompileShader("PSOcean", "ps_5_0", oceanPs) ||
         !CompileShader("VSFullscreen", "vs_5_0", postVs) ||
         !CompileShader("PSPostProcess", "ps_5_0", postPs) ||
@@ -2473,6 +3931,7 @@ bool CustomOceanApp::CreatePipeline() {
         FAILED(device_->CreateVertexShader(mangroveVs->GetBufferPointer(), mangroveVs->GetBufferSize(), nullptr, &mangroveVertexShader_)) ||
         FAILED(device_->CreatePixelShader(mangrovePs->GetBufferPointer(), mangrovePs->GetBufferSize(), nullptr, &mangrovePixelShader_)) ||
         FAILED(device_->CreateVertexShader(oceanVs->GetBufferPointer(), oceanVs->GetBufferSize(), nullptr, &oceanVertexShader_)) ||
+        FAILED(device_->CreateVertexShader(surfDomainVs->GetBufferPointer(), surfDomainVs->GetBufferSize(), nullptr, &surfDomainVertexShader_)) ||
         FAILED(device_->CreatePixelShader(oceanPs->GetBufferPointer(), oceanPs->GetBufferSize(), nullptr, &oceanPixelShader_)) ||
         FAILED(device_->CreateVertexShader(postVs->GetBufferPointer(), postVs->GetBufferSize(), nullptr, &postVertexShader_)) ||
         FAILED(device_->CreatePixelShader(postPs->GetBufferPointer(), postPs->GetBufferSize(), nullptr, &postPixelShader_)) ||
@@ -2573,10 +4032,16 @@ bool CustomOceanApp::CreatePipeline() {
     if (!CreateOceanNormalMap()) {
         return false;
     }
+    if (!CreateSandDetailTexture()) {
+        return false;
+    }
     if (!CreateRouteMapTexture()) {
         return false;
     }
     if (!BuildTerrainMesh()) {
+        return false;
+    }
+    if (!BuildSurfDomainMesh()) {
         return false;
     }
     if (!BuildMangroveSystem()) {
@@ -2778,6 +4243,128 @@ bool CustomOceanApp::CreateOceanNormalMap() {
     return true;
 }
 
+bool CustomOceanApp::CreateSandDetailTexture() {
+    std::vector<std::uint32_t> texels(
+        static_cast<std::size_t>(kSandDetailMapSize * kSandDetailMapSize));
+
+    struct SandWave {
+        int x;
+        int y;
+        float amplitude;
+        float phase;
+    };
+
+    std::vector<SandWave> waves;
+    waves.reserve(52);
+    std::uint32_t sandState = 0x5A9D2B11u;
+    for (int i = 0; i < 52; ++i) {
+        const int band = i / 13;
+        const int maxFrequency = band == 0 ? 9 : band == 1 ? 21 : band == 2 ? 46 : 92;
+        int fx = 1 + static_cast<int>(Random01(sandState) * static_cast<float>(maxFrequency));
+        int fy = 1 + static_cast<int>(Random01(sandState) * static_cast<float>(maxFrequency));
+        if (Random01(sandState) < 0.5f) {
+            fx = -fx;
+        }
+        if (Random01(sandState) < 0.5f) {
+            fy = -fy;
+        }
+        const float frequency = std::sqrt(static_cast<float>(fx * fx + fy * fy));
+        const float bandScale =
+            band == 0 ? 0.042f :
+            band == 1 ? 0.026f :
+            band == 2 ? 0.015f :
+            0.0075f;
+        waves.push_back(SandWave{
+            fx,
+            fy,
+            bandScale * (0.70f + 0.60f * Random01(sandState)) / std::max(frequency, 1.0f),
+            Random01(sandState) * kTwoPi});
+    }
+
+    const auto pack01 = [](float value) -> std::uint32_t {
+        return static_cast<std::uint32_t>(Saturate(value) * 255.0f + 0.5f);
+    };
+    const auto packSigned = [](float value) -> std::uint32_t {
+        return static_cast<std::uint32_t>(Saturate(value * 0.5f + 0.5f) * 255.0f + 0.5f);
+    };
+
+    for (int y = 0; y < kSandDetailMapSize; ++y) {
+        for (int x = 0; x < kSandDetailMapSize; ++x) {
+            const float u = static_cast<float>(x) / static_cast<float>(kSandDetailMapSize);
+            const float v = static_cast<float>(y) / static_cast<float>(kSandDetailMapSize);
+            float height = 0.0f;
+            float dhdu = 0.0f;
+            float dhdv = 0.0f;
+            for (const SandWave& wave : waves) {
+                const float theta =
+                    kTwoPi * (static_cast<float>(wave.x) * u + static_cast<float>(wave.y) * v) +
+                    wave.phase;
+                const float s = std::sin(theta);
+                const float c = std::cos(theta);
+                height += wave.amplitude * s;
+                dhdu += wave.amplitude * kTwoPi * static_cast<float>(wave.x) * c;
+                dhdv += wave.amplitude * kTwoPi * static_cast<float>(wave.y) * c;
+            }
+
+            const float cellular =
+                Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y), 91u) * 0.62f +
+                Hash01(static_cast<std::uint32_t>(x / 3), static_cast<std::uint32_t>(y / 3), 92u) * 0.38f;
+            const float fineGrain =
+                0.5f +
+                0.5f * std::sin(u * kTwoPi * 173.0f + v * kTwoPi * 41.0f + cellular * 5.7f);
+            const float shellFleck =
+                SmoothStep(0.965f, 0.996f, cellular) *
+                (0.72f + 0.28f * fineGrain);
+            const float albedo =
+                Saturate(0.48f + height * 2.15f + fineGrain * 0.18f + shellFleck * 0.34f);
+            const float roughness =
+                Saturate(0.58f + (1.0f - fineGrain) * 0.22f - shellFleck * 0.18f + std::abs(height) * 0.80f);
+            const float slopeX = Clamp(dhdu * 0.018f, -1.0f, 1.0f);
+            const float slopeY = Clamp(dhdv * 0.018f, -1.0f, 1.0f);
+
+            const std::uint32_t r = packSigned(slopeX);
+            const std::uint32_t g = packSigned(slopeY);
+            const std::uint32_t b = pack01(albedo);
+            const std::uint32_t a = pack01(roughness);
+            texels[static_cast<std::size_t>(y * kSandDetailMapSize + x)] =
+                r | (g << 8u) | (b << 16u) | (a << 24u);
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = kSandDetailMapSize;
+    desc.Height = kSandDetailMapSize;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA data{};
+    data.pSysMem = texels.data();
+    data.SysMemPitch = kSandDetailMapSize * sizeof(std::uint32_t);
+    if (FAILED(device_->CreateTexture2D(&desc, &data, &sandDetailTexture_))) {
+        lastError_ = "CreateTexture2D failed for sand detail texture";
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = desc.Format;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+    if (FAILED(device_->CreateShaderResourceView(
+            sandDetailTexture_.Get(),
+            &srvDesc,
+            &sandDetailSrv_))) {
+        lastError_ = "CreateShaderResourceView failed for sand detail texture";
+        sandDetailTexture_.Reset();
+        return false;
+    }
+
+    return true;
+}
+
 bool CustomOceanApp::CreateRouteMapTexture() {
     routeCpuData_.assign(static_cast<std::size_t>(kRouteMapSize * kRouteMapSize), XMFLOAT4());
     for (int y = 0; y < kRouteMapSize; ++y) {
@@ -2787,59 +4374,91 @@ bool CustomOceanApp::CreateRouteMapTexture() {
             const float u = static_cast<float>(x) / static_cast<float>(kRouteMapSize - 1);
             const float worldX = (u - 0.5f) * kRouteTileSizeMeters;
 
-            const float islandX = worldX - 930.0f;
-            const float islandZ = worldZ - 330.0f;
-            const float islandNorm = std::sqrt(
-                (islandX * islandX) / (520.0f * 520.0f) +
-                (islandZ * islandZ) / (250.0f * 250.0f));
-            const float landMask = 1.0f - SmoothStep(0.92f, 1.03f, islandNorm);
-            const float islandShelf = 1.0f - SmoothStep(1.02f, 2.85f, islandNorm);
+            const float islandX = worldX;
+            const float islandZ = worldZ - 760.0f;
+            const float islandYaw = Radians(-7.0f);
+            const float c = std::cos(islandYaw);
+            const float s = std::sin(islandYaw);
+            const float localX = islandX * c + islandZ * s;
+            const float localZ = -islandX * s + islandZ * c;
+            const float majorRadius = 930.0f;
+            const float minorRadius = 600.0f;
+            const float normX = localX / majorRadius;
+            const float normZ = localZ / minorRadius;
+            const float islandNorm = std::sqrt(normX * normX + normZ * normZ);
+            const float islandAngle = std::atan2(normZ, normX);
+            const float stormRidgeNoise =
+                0.5f + 0.5f * std::sin(worldX * 0.010f + worldZ * -0.013f + std::sin(worldZ * 0.004f) * 1.6f);
+            const float fineShoreNoise =
+                std::sin(worldX * 0.020f + worldZ * 0.017f) * 0.030f +
+                std::sin(worldX * -0.034f + worldZ * 0.027f + 1.8f) * 0.018f;
+            float boundary =
+                1.0f +
+                std::sin(islandAngle * 2.0f + 0.55f) * 0.065f +
+                std::sin(islandAngle * 3.0f - 1.20f) * 0.045f +
+                std::sin(islandAngle * 6.0f + 2.40f) * 0.025f +
+                fineShoreNoise;
+            boundary += AngularLobe(islandAngle, Radians(18.0f), 0.28f, 0.20f) * 0.11f;
+            boundary -= AngularLobe(islandAngle, Radians(96.0f), 0.32f, 0.22f) * 0.15f;
+            boundary -= AngularLobe(islandAngle, Radians(-55.0f), 0.24f, 0.18f) * 0.10f;
 
-            const float sandbarCenterZ =
-                -230.0f +
-                std::sin(worldX * 0.0031f) * 90.0f +
-                std::sin(worldX * 0.0074f + 1.7f) * 35.0f;
-            const float barAcross = std::abs(worldZ - sandbarCenterZ) /
-                (260.0f + 65.0f * std::sin(worldX * 0.0020f + 0.6f));
-            const float barAlong = std::abs(worldX + 280.0f) / 1650.0f;
-            const float sandbar =
-                (1.0f - SmoothStep(0.64f, 1.76f, barAcross)) *
-                (1.0f - SmoothStep(0.82f, 1.10f, barAlong));
+            const float islandDistanceMeters =
+                (boundary - islandNorm) *
+                (minorRadius * (0.78f + 0.22f * std::abs(std::cos(islandAngle))));
+            float signedShoreDistanceMeters = islandDistanceMeters;
 
-            const float outerBank =
-                (1.0f - SmoothStep(0.48f, 1.15f, std::abs(worldZ + 710.0f) / 520.0f)) *
-                (1.0f - SmoothStep(0.70f, 1.12f, std::abs(worldX - 320.0f) / 1920.0f));
-            const float bank = Saturate(std::max(std::max(islandShelf, sandbar), outerBank * 0.64f));
+            const float offshoreMeters = std::max(-signedShoreDistanceMeters, 0.0f);
+            const float reefFlat = 1.0f - SmoothStep(80.0f, 520.0f, offshoreMeters);
+            const float nearshore = 1.0f - SmoothStep(0.0f, 190.0f, offshoreMeters);
             const float channelNoise =
-                0.5f + 0.5f * std::sin(worldX * 0.0068f + worldZ * 0.0032f + std::sin(worldZ * 0.0041f) * 1.3f);
+                0.5f + 0.5f * std::sin(worldX * 0.0062f + worldZ * 0.0038f + std::sin(worldZ * 0.0043f) * 1.2f);
             const float channelCut =
-                SmoothStep(0.46f, 0.86f, channelNoise) *
-                (1.0f - SmoothStep(0.62f, 1.18f, std::abs(worldZ - 120.0f) / 420.0f));
+                SmoothStep(0.58f, 0.88f, channelNoise) *
+                (1.0f - SmoothStep(220.0f, 520.0f, offshoreMeters));
 
-            float depth = kRouteDeepDepthMeters;
-            const float bankDepth = 1.15f + (1.0f - bank) * 9.0f + channelCut * 5.0f;
-            depth = depth + (bankDepth - depth) * bank;
-            depth = depth + (0.05f - depth) * landMask;
-            depth = Clamp(depth, 0.03f, kRouteDeepDepthMeters);
+            float waterDepth = kRouteDeepDepthMeters;
+            const float bankDepth = 0.40f + offshoreMeters * 0.010f + channelCut * 2.4f;
+            waterDepth = waterDepth + (bankDepth - waterDepth) * reefFlat;
+            waterDepth = waterDepth + (0.10f - waterDepth) * nearshore;
+            waterDepth = Clamp(waterDepth, 0.03f, kRouteDeepDepthMeters);
 
-            const float grassPatch =
-                0.5f + 0.5f * std::sin(worldX * 0.012f - worldZ * 0.018f + std::sin(worldX * 0.004f) * 1.8f);
-            const float grassFine =
-                0.5f + 0.5f * std::sin(worldX * 0.037f + worldZ * 0.029f + 4.1f);
-            const float depthForGrass =
-                SmoothStep(2.0f, 5.2f, depth) *
-                (1.0f - SmoothStep(15.0f, 29.0f, depth));
-            const float material =
-                Saturate((grassPatch * 0.68f + grassFine * 0.22f + islandShelf * 0.10f - 0.34f) * 1.65f) *
-                depthForGrass *
-                (1.0f - landMask);
-            const float shoreInfluence =
-                Saturate(std::max(
-                    1.0f - SmoothStep(1.0f, 2.35f, islandNorm),
-                    std::max(bank * 0.58f, landMask)));
+            const float dryLand = SmoothStep(0.0f, 46.0f, signedShoreDistanceMeters);
+            const float shoreBand = 1.0f - SmoothStep(0.0f, 14.0f, std::abs(signedShoreDistanceMeters));
+            const float surfBand =
+                SmoothStep(-54.0f, -12.0f, signedShoreDistanceMeters) *
+                (1.0f - SmoothStep(2.5f, 9.0f, signedShoreDistanceMeters));
+            const float duneEnvelope =
+                dryLand *
+                SmoothStep(22.0f, 150.0f, signedShoreDistanceMeters) *
+                (1.0f - SmoothStep(620.0f, 900.0f, signedShoreDistanceMeters));
+            const float duneUndulation =
+                duneEnvelope *
+                (std::sin(localX * 0.018f + localZ * 0.006f + stormRidgeNoise * 2.8f) * 0.14f +
+                 std::sin(localX * -0.009f + localZ * 0.021f + 1.7f) * 0.075f +
+                 std::sin(worldX * 0.043f + worldZ * -0.031f + 0.4f) * 0.032f);
+            const float duneRidge =
+                0.52f +
+                SmoothStep(35.0f, 190.0f, signedShoreDistanceMeters) * 0.74f +
+                stormRidgeNoise * 0.18f;
+            const float wetSlopeHeight = signedShoreDistanceMeters * 0.0125f;
+            const float inlandHeight =
+                std::min(
+                    0.05f + signedShoreDistanceMeters * 0.0085f + duneUndulation,
+                    duneRidge);
+            const float terrainHeightRelativeToSeaMeters =
+                signedShoreDistanceMeters > 0.0f
+                    ? Clamp(inlandHeight, 0.02f, duneRidge)
+                    : Clamp(wetSlopeHeight, -waterDepth, -0.03f);
+            const float materialBlend = Saturate(0.56f + dryLand * 0.34f + shoreBand * 0.18f - reefFlat * 0.12f);
+            const float foamWetnessMask =
+                Saturate(std::max(shoreBand * 0.72f, surfBand));
 
             routeCpuData_[static_cast<std::size_t>(y * kRouteMapSize + x)] =
-                XMFLOAT4(depth, landMask, material, shoreInfluence);
+                XMFLOAT4(
+                    terrainHeightRelativeToSeaMeters,
+                    signedShoreDistanceMeters,
+                    materialBlend,
+                    foamWetnessMask);
         }
     }
 
@@ -2895,12 +4514,12 @@ bool CustomOceanApp::BuildTerrainMesh() {
     const int grid = kTerrainGrid;
     const float dx = routeSizeMeters_.x / static_cast<float>(grid - 1);
     const float dz = routeSizeMeters_.y / static_cast<float>(grid - 1);
-    const Vec3 mangrove(0.12f, 0.20f, 0.08f);
+    const Vec3 dampSand(0.78f, 0.74f, 0.66f);
+    const Vec3 drySand(0.91f, 0.89f, 0.82f);
 
     std::vector<float> heights(static_cast<std::size_t>(grid * grid), 0.0f);
-    std::vector<float> rawLandWeights(static_cast<std::size_t>(grid * grid), 0.0f);
-    std::vector<float> landWeights(static_cast<std::size_t>(grid * grid), 0.0f);
-    std::vector<Vec3> colors(static_cast<std::size_t>(grid * grid), mangrove);
+    std::vector<float> shoreDistances(static_cast<std::size_t>(grid * grid), -10000.0f);
+    std::vector<Vec3> colors(static_cast<std::size_t>(grid * grid), drySand);
     const auto index = [grid](int x, int z) {
         return static_cast<std::size_t>(z * grid + x);
     };
@@ -2912,25 +4531,26 @@ bool CustomOceanApp::BuildTerrainMesh() {
             const float u = static_cast<float>(x) / static_cast<float>(grid - 1);
             const float worldX = routeOriginXZ_.x + (u - 0.5f) * routeSizeMeters_.x;
             const RouteSampleCpu sample = SampleRouteCpu(Vec3(worldX, 0.0f, worldZ));
-            const float rawLand = Saturate(sample.landMask);
-            const float land = SmoothStep(0.12f, 0.78f, sample.landMask);
-            const float landHeight =
-                land * (1.25f + sample.shore * 0.35f) +
-                land * land * 0.65f;
-            const float heightBlend = SmoothStep(0.35f, 0.78f, rawLand);
-            const float height = landHeight * heightBlend;
+            const float height = sample.valid
+                ? sample.terrainHeightRelativeToSeaMeters
+                : -routeDeepDepthMeters_;
+            const float shoreDistance = sample.valid
+                ? sample.signedShoreDistanceMeters
+                : -10000.0f;
             const float colorNoise =
                 0.90f +
                 0.075f * std::sin(worldX * 0.021f + worldZ * 0.015f) +
                 0.050f * std::sin(worldX * -0.053f + worldZ * 0.047f + 1.9f);
+            const float dryBlend = SmoothStep(0.02f, 0.62f, height);
+            const float wetBlend = 1.0f - SmoothStep(0.0f, 0.20f, std::abs(height));
+            const Vec3 sand = dampSand * (1.0f - dryBlend) + drySand * dryBlend;
             const Vec3 color(
-                Saturate(mangrove.x * colorNoise),
-                Saturate(mangrove.y * colorNoise),
-                Saturate(mangrove.z * colorNoise));
+                Saturate(sand.x * colorNoise * (1.0f - wetBlend * 0.10f)),
+                Saturate(sand.y * colorNoise * (1.0f - wetBlend * 0.08f)),
+                Saturate(sand.z * colorNoise * (1.0f + wetBlend * 0.03f)));
 
             heights[index(x, z)] = height;
-            rawLandWeights[index(x, z)] = rawLand;
-            landWeights[index(x, z)] = land;
+            shoreDistances[index(x, z)] = shoreDistance;
             colors[index(x, z)] = color;
         }
     }
@@ -2976,23 +4596,17 @@ bool CustomOceanApp::BuildTerrainMesh() {
     terrainIndices_.reserve(static_cast<std::size_t>((grid - 1) * (grid - 1) * 6));
     for (int z = 0; z < grid - 1; ++z) {
         for (int x = 0; x < grid - 1; ++x) {
-            const float maxLand = std::max(
-                std::max(rawLandWeights[index(x, z)], rawLandWeights[index(x + 1, z)]),
-                std::max(rawLandWeights[index(x, z + 1)], rawLandWeights[index(x + 1, z + 1)]));
-            const float avgLand =
-                (rawLandWeights[index(x, z)] +
-                 rawLandWeights[index(x + 1, z)] +
-                 rawLandWeights[index(x, z + 1)] +
-                 rawLandWeights[index(x + 1, z + 1)]) *
-                0.25f;
-            if (maxLand <= 0.35f || avgLand <= 0.28f) {
-                continue;
-            }
-
             const std::uint32_t i0 = static_cast<std::uint32_t>(index(x, z));
             const std::uint32_t i1 = static_cast<std::uint32_t>(index(x + 1, z));
             const std::uint32_t i2 = static_cast<std::uint32_t>(index(x, z + 1));
             const std::uint32_t i3 = static_cast<std::uint32_t>(index(x + 1, z + 1));
+            const float maxShoreDistance = std::max(
+                std::max(shoreDistances[static_cast<std::size_t>(i0)], shoreDistances[static_cast<std::size_t>(i1)]),
+                std::max(shoreDistances[static_cast<std::size_t>(i2)], shoreDistances[static_cast<std::size_t>(i3)]));
+            if (maxShoreDistance <= -24.0f) {
+                continue;
+            }
+
             terrainIndices_.push_back(i0);
             terrainIndices_.push_back(i2);
             terrainIndices_.push_back(i1);
@@ -3031,6 +4645,248 @@ bool CustomOceanApp::BuildTerrainMesh() {
     return true;
 }
 
+bool CustomOceanApp::BuildSurfDomainMesh() {
+    // FEATURE: Coastline/StationarySurfDomain
+    // Build a stationary world-space surf band. This is separate from the
+    // boat-centered kOceanGrid so future breakers cannot inherit boat speed.
+    surfDomainVertices_.clear();
+    surfDomainIndices_.clear();
+    surfDomainVertexBuffer_.Reset();
+    surfDomainIndexBuffer_.Reset();
+
+    if (!routeMapEnabled_ ||
+        routeCpuData_.size() != static_cast<std::size_t>(kRouteMapSize * kRouteMapSize) ||
+        routeSizeMeters_.x <= 0.0f ||
+        routeSizeMeters_.y <= 0.0f) {
+        return true;
+    }
+
+    const int grid = kSurfDomainGrid;
+    const float dx = routeSizeMeters_.x / static_cast<float>(grid - 1);
+    const float dz = routeSizeMeters_.y / static_cast<float>(grid - 1);
+    const auto sourceIndex = [grid](int x, int z) {
+        return static_cast<std::size_t>(z * grid + x);
+    };
+
+    std::vector<float> depths(static_cast<std::size_t>(grid * grid), kRouteDeepDepthMeters);
+    std::vector<float> shoreDistances(static_cast<std::size_t>(grid * grid), -10000.0f);
+    std::vector<std::uint8_t> valid(static_cast<std::size_t>(grid * grid), 0u);
+    for (int z = 0; z < grid; ++z) {
+        const float v = static_cast<float>(z) / static_cast<float>(grid - 1);
+        const float worldZ = routeOriginXZ_.y + (v - 0.5f) * routeSizeMeters_.y;
+        for (int x = 0; x < grid; ++x) {
+            const float u = static_cast<float>(x) / static_cast<float>(grid - 1);
+            const float worldX = routeOriginXZ_.x + (u - 0.5f) * routeSizeMeters_.x;
+            const RouteSampleCpu sample = SampleRouteCpu(Vec3(worldX, 0.0f, worldZ));
+            const std::size_t idx = sourceIndex(x, z);
+            valid[idx] = sample.valid ? 1u : 0u;
+            depths[idx] = sample.valid ? sample.derivedWaterDepthMeters : kRouteDeepDepthMeters;
+            shoreDistances[idx] = sample.valid ? sample.signedShoreDistanceMeters : -10000.0f;
+        }
+    }
+
+    // Solve well outside the visible breaker ribbon so energy enters in water
+    // deep enough for finite-depth dispersion and shoaling to be meaningful.
+    constexpr int kProfileBins = 1024;
+    constexpr float kProfileMinS = -1200.0f;
+    constexpr float kProfileMaxS = 12.0f;
+    constexpr float kProfileRange = kProfileMaxS - kProfileMinS;
+    constexpr float kProfileBinWidth = kProfileRange / static_cast<float>(kProfileBins - 1);
+    std::array<float, kProfileBins> depthSum{};
+    std::array<float, kProfileBins> depthWeight{};
+    for (std::size_t i = 0; i < depths.size(); ++i) {
+        if (!valid[i]) {
+            continue;
+        }
+        const float s = shoreDistances[i];
+        if (s < kProfileMinS || s > kProfileMaxS) {
+            continue;
+        }
+        const int bin = std::clamp(
+            static_cast<int>((s - kProfileMinS) / kProfileRange * static_cast<float>(kProfileBins - 1)),
+            0,
+            kProfileBins - 1);
+        depthSum[static_cast<std::size_t>(bin)] += depths[i];
+        depthWeight[static_cast<std::size_t>(bin)] += 1.0f;
+    }
+
+    std::vector<NearShoreCrossShorePoint> crossShoreProfile;
+    crossShoreProfile.reserve(kProfileBins);
+    for (int i = 0; i < kProfileBins; ++i) {
+        const float s = kProfileMinS + static_cast<float>(i) * kProfileBinWidth;
+        const float fallbackDepth = Clamp(-s * 0.0125f, 0.03f, routeDeepDepthMeters_);
+        const float avgDepth =
+            depthWeight[static_cast<std::size_t>(i)] > 0.0f
+                ? depthSum[static_cast<std::size_t>(i)] / depthWeight[static_cast<std::size_t>(i)]
+                : fallbackDepth;
+        crossShoreProfile.push_back(NearShoreCrossShorePoint{s, avgDepth});
+    }
+
+    const CustomOceanProfile& oceanProfile = ocean_.GetProfile();
+    NearShoreWaveProfile nearShoreProfile;
+    nearShoreProfile.gravity = oceanProfile.gravity;
+    nearShoreProfile.significantWaveHeight =
+        oceanProfile.appearance.appearance == CustomOceanAppearance::KeyWestSandFlats
+            ? std::sqrt(
+                  oceanProfile.significantWaveHeight * oceanProfile.significantWaveHeight +
+                  oceanProfile.swellHeight * oceanProfile.swellHeight)
+            : 0.0f;
+    nearShoreProfile.peakPeriodSeconds =
+        oceanProfile.swellHeight > 0.05f
+            ? std::sqrt(
+                  kTwoPi * std::max(oceanProfile.swellWavelength, 1.0f) /
+                  std::max(oceanProfile.gravity, 0.01f))
+            : Clamp(5.15f + nearShoreProfile.significantWaveHeight * 0.45f, 4.8f, 6.8f);
+    nearShoreProfile.offshoreDepthMeters = 15.0f;
+    nearShoreProfile.offshoreDirection =
+        oceanProfile.swellHeight > 0.05f
+            ? oceanProfile.swellDirection
+            : oceanProfile.windDirection;
+    nearShoreProfile.breakerIndex = 0.78f;
+    nearShoreProfile.stableWaveHeightDepthRatio = 0.40f;
+    nearShoreProfile.breakingDecayCoefficient = 0.15f;
+    nearShoreProfile.whitewaterDecaySeconds = 24.0f;
+    nearShoreProfile.minimumWetDepthMeters = 0.06f;
+    nearShoreProfile.fullWetDepthMeters = 0.28f;
+    nearShoreProfile.landFadeStartMeters = 1.50f;
+    nearShoreProfile.landFadeEndMeters = 7.50f;
+    nearShoreProfile.foreshoreSlope = 0.0125f;
+    nearShoreProfile.maximumSetupMeters = 0.65f;
+
+    ocean_.ConfigureNearShoreWaves(
+        nearShoreProfile,
+        crossShoreProfile,
+        [this](const Vec3& worldPosition) {
+            const RouteSampleCpu route = SampleRouteCpu(worldPosition);
+            NearShoreBathymetrySample bathymetry;
+            bathymetry.valid = route.valid;
+            bathymetry.stillWaterDepthMeters = route.derivedWaterDepthMeters;
+            bathymetry.signedShoreDistanceMeters = route.signedShoreDistanceMeters;
+            // RouteShoreNormal points toward open water; the transform model's
+            // contract is the opposite, toward land.
+            bathymetry.shorewardNormal = -RouteShoreNormal(worldPosition);
+            return bathymetry;
+        });
+
+    const NearShoreWaveModel& nearShoreWaves = ocean_.GetNearShoreWaveModel();
+    if (!nearShoreWaves.IsValid()) {
+        return true;
+    }
+
+    std::vector<std::int32_t> remap(static_cast<std::size_t>(grid * grid), -1);
+    const auto addVertex = [&](int x, int z) -> std::uint32_t {
+        const std::size_t src = sourceIndex(x, z);
+        if (remap[src] >= 0) {
+            return static_cast<std::uint32_t>(remap[src]);
+        }
+
+        const float u = static_cast<float>(x) / static_cast<float>(grid - 1);
+        const float v = static_cast<float>(z) / static_cast<float>(grid - 1);
+        const float worldX = routeOriginXZ_.x + (u - 0.5f) * routeSizeMeters_.x;
+        const float worldZ = routeOriginXZ_.y + (v - 0.5f) * routeSizeMeters_.y;
+        const int xm = std::max(x - 1, 0);
+        const int xp = std::min(x + 1, grid - 1);
+        const int zm = std::max(z - 1, 0);
+        const int zp = std::min(z + 1, grid - 1);
+        const float dsdx =
+            (shoreDistances[sourceIndex(xp, z)] - shoreDistances[sourceIndex(xm, z)]) /
+            std::max(static_cast<float>(xp - xm) * dx, 0.001f);
+        const float dsdz =
+            (shoreDistances[sourceIndex(x, zp)] - shoreDistances[sourceIndex(x, zm)]) /
+            std::max(static_cast<float>(zp - zm) * dz, 0.001f);
+        const Vec3 shorewardNormal = NormalizeOr(
+            Vec3(dsdx, 0.0f, dsdz),
+            nearShoreProfile.offshoreDirection);
+        NearShoreBathymetrySample bathymetry;
+        bathymetry.valid = valid[src] != 0u;
+        bathymetry.stillWaterDepthMeters = depths[src];
+        bathymetry.signedShoreDistanceMeters = shoreDistances[src];
+        bathymetry.shorewardNormal = shorewardNormal;
+        const NearShoreWaveState wave = nearShoreWaves.Evaluate(
+            Vec3(worldX, oceanProfile.meanHeight, worldZ),
+            bathymetry);
+
+        const std::uint32_t dst = static_cast<std::uint32_t>(surfDomainVertices_.size());
+        surfDomainVertices_.push_back(Vertex{
+            worldX,
+            0.0f,
+            worldZ,
+            wave.direction.x,
+            wave.waveNumber,
+            wave.direction.z,
+            wave.waveHeight,
+            wave.breaking,
+            wave.whitewater,
+            wave.setupMeters,
+            wave.phaseRadians,
+            shoreDistances[src]});
+        remap[src] = static_cast<std::int32_t>(dst);
+        return dst;
+    };
+
+    surfDomainIndices_.reserve(static_cast<std::size_t>((grid - 1) * (grid - 1) * 6));
+    for (int z = 0; z < grid - 1; ++z) {
+        for (int x = 0; x < grid - 1; ++x) {
+            const std::size_t i0 = sourceIndex(x, z);
+            const std::size_t i1 = sourceIndex(x + 1, z);
+            const std::size_t i2 = sourceIndex(x, z + 1);
+            const std::size_t i3 = sourceIndex(x + 1, z + 1);
+            if (!valid[i0] || !valid[i1] || !valid[i2] || !valid[i3]) {
+                continue;
+            }
+
+            const float minDepth = std::min(std::min(depths[i0], depths[i1]), std::min(depths[i2], depths[i3]));
+            const float maxDepth = std::max(std::max(depths[i0], depths[i1]), std::max(depths[i2], depths[i3]));
+            const float minShoreDistance = std::min(
+                std::min(shoreDistances[i0], shoreDistances[i1]),
+                std::min(shoreDistances[i2], shoreDistances[i3]));
+            const float maxShoreDistance = std::max(
+                std::max(shoreDistances[i0], shoreDistances[i1]),
+                std::max(shoreDistances[i2], shoreDistances[i3]));
+
+            const bool inSurfSdfBand = maxShoreDistance > -300.0f && minShoreDistance < 8.0f;
+            const bool inSurfDepthBand = maxDepth > 0.04f && minDepth < 22.0f;
+            if (!inSurfSdfBand || !inSurfDepthBand) {
+                continue;
+            }
+
+            const std::uint32_t v0 = addVertex(x, z);
+            const std::uint32_t v1 = addVertex(x + 1, z);
+            const std::uint32_t v2 = addVertex(x, z + 1);
+            const std::uint32_t v3 = addVertex(x + 1, z + 1);
+            surfDomainIndices_.push_back(v0);
+            surfDomainIndices_.push_back(v2);
+            surfDomainIndices_.push_back(v1);
+            surfDomainIndices_.push_back(v1);
+            surfDomainIndices_.push_back(v2);
+            surfDomainIndices_.push_back(v3);
+        }
+    }
+
+    if (surfDomainVertices_.empty() || surfDomainIndices_.empty()) {
+        return true;
+    }
+
+    if (!CreateImmutableBuffer(
+            surfDomainVertices_.data(),
+            static_cast<std::uint32_t>(surfDomainVertices_.size() * sizeof(Vertex)),
+            D3D11_BIND_VERTEX_BUFFER,
+            surfDomainVertexBuffer_,
+            "CreateBuffer failed for stationary surf-domain vertex buffer")) {
+        return false;
+    }
+    if (!CreateImmutableBuffer(
+            surfDomainIndices_.data(),
+            static_cast<std::uint32_t>(surfDomainIndices_.size() * sizeof(std::uint32_t)),
+            D3D11_BIND_INDEX_BUFFER,
+            surfDomainIndexBuffer_,
+            "CreateBuffer failed for stationary surf-domain index buffer")) {
+        return false;
+    }
+
+    return true;
+}
+
 bool CustomOceanApp::CreateImmutableBuffer(
     const void* data,
     std::uint32_t byteSize,
@@ -3060,8 +4916,11 @@ bool CustomOceanApp::BuildMangroveSystem() {
     mangroveRootIndices_.clear();
     mangroveCanopyVertices_.clear();
     mangroveCanopyIndices_.clear();
+    palmVertices_.clear();
+    palmIndices_.clear();
     mangroveRootInstances_.clear();
     mangroveCanopyInstances_.clear();
+    palmInstances_.clear();
 
     mangroveRootVertexBuffer_.Reset();
     mangroveRootIndexBuffer_.Reset();
@@ -3069,6 +4928,13 @@ bool CustomOceanApp::BuildMangroveSystem() {
     mangroveCanopyVertexBuffer_.Reset();
     mangroveCanopyIndexBuffer_.Reset();
     mangroveCanopyInstanceBuffer_.Reset();
+    palmVertexBuffer_.Reset();
+    palmIndexBuffer_.Reset();
+    palmInstanceBuffer_.Reset();
+
+    if (!kRenderIslandVegetation) {
+        return true;
+    }
 
     if (!routeMapEnabled_ ||
         routeCpuData_.size() != static_cast<std::size_t>(kRouteMapSize * kRouteMapSize) ||
@@ -3077,8 +4943,35 @@ bool CustomOceanApp::BuildMangroveSystem() {
         return true;
     }
 
+    if (!palmMesh_.IsValid()) {
+        palmMesh_ = LoadVisualMesh(AssetRootPath() / "vegetation" / "tropical_palm_tree_lod.bvm");
+    }
     BuildMangroveRootMesh(mangroveRootVertices_, mangroveRootIndices_);
     BuildMangroveCanopyMesh(mangroveCanopyVertices_, mangroveCanopyIndices_);
+    if (palmMesh_.IsValid()) {
+        palmVertices_.reserve(palmMesh_.vertices.size());
+        palmIndices_.reserve(palmMesh_.triangles.size() * 3u);
+        for (const VisualVertex& vertex : palmMesh_.vertices) {
+            palmVertices_.push_back(Vertex{
+                vertex.localPosition.x,
+                vertex.localPosition.y,
+                vertex.localPosition.z,
+                vertex.localNormal.x,
+                vertex.localNormal.y,
+                vertex.localNormal.z,
+                vertex.localColor.x,
+                vertex.localColor.y,
+                vertex.localColor.z,
+                1.0f,
+                vertex.u,
+                vertex.v});
+        }
+        for (const VisualTriangle& triangle : palmMesh_.triangles) {
+            palmIndices_.push_back(triangle.a);
+            palmIndices_.push_back(triangle.b);
+            palmIndices_.push_back(triangle.c);
+        }
+    }
     if (mangroveRootVertices_.empty() ||
         mangroveRootIndices_.empty() ||
         mangroveCanopyVertices_.empty() ||
@@ -3106,27 +4999,35 @@ bool CustomOceanApp::BuildMangroveSystem() {
         return instance;
     };
 
-    constexpr std::size_t kMaxRootInstances = 3200u;
-    constexpr std::size_t kMaxCanopyInstances = 7200u;
+    constexpr std::size_t kMaxRootInstances = 0u;
+    constexpr std::size_t kMaxCanopyInstances = 0u;
+    constexpr std::size_t kMaxPalmInstances = 260u;
     const float metersPerTexelX = routeSizeMeters_.x / static_cast<float>(kRouteMapSize - 1);
     const float metersPerTexelZ = routeSizeMeters_.y / static_cast<float>(kRouteMapSize - 1);
     const float jitterRadius = std::max(metersPerTexelX, metersPerTexelZ) * 1.35f;
 
     for (int z = 1; z < kRouteMapSize - 1; z += kMangroveRouteStep) {
         for (int x = 1; x < kRouteMapSize - 1; x += kMangroveRouteStep) {
-            if (mangroveRootInstances_.size() >= kMaxRootInstances ||
-                mangroveCanopyInstances_.size() >= kMaxCanopyInstances) {
+            if (palmInstances_.size() >= kMaxPalmInstances) {
                 break;
             }
 
             const XMFLOAT4& center = texel(x, z);
-            const float rawLand = Saturate(center.y);
+            const float centerHeight = RouteTerrainHeightRelativeToSeaMeters(center);
+            const float centerDistance = RouteSignedShoreDistanceMeters(center);
+            const float rawLand =
+                SmoothStep(0.0f, 36.0f, centerDistance) *
+                SmoothStep(0.02f, 0.24f, centerHeight);
             if (rawLand < 0.32f || rawLand > 0.52f) {
                 continue;
             }
 
-            const float gradientX = texel(x + 1, z).y - texel(x - 1, z).y;
-            const float gradientZ = texel(x, z + 1).y - texel(x, z - 1).y;
+            const float gradientX =
+                RouteSignedShoreDistanceMeters(texel(x + 1, z)) -
+                RouteSignedShoreDistanceMeters(texel(x - 1, z));
+            const float gradientZ =
+                RouteSignedShoreDistanceMeters(texel(x, z + 1)) -
+                RouteSignedShoreDistanceMeters(texel(x, z - 1));
             const Vec3 inland = NormalizeOr(Vec3(gradientX, 0.0f, gradientZ), Vec3::Zero());
             if (LengthSquared(inland) < 1.0e-6f) {
                 continue;
@@ -3136,7 +5037,7 @@ bool CustomOceanApp::BuildMangroveSystem() {
             const float edgeFactor =
                 SmoothStep(0.32f, 0.38f, rawLand) *
                 (1.0f - SmoothStep(0.46f, 0.54f, rawLand));
-            const float density = 0.64f + edgeFactor * 0.34f;
+            const float density = 0.16f + edgeFactor * 0.22f;
             if (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 11u) > density) {
                 continue;
             }
@@ -3152,14 +5053,10 @@ bool CustomOceanApp::BuildMangroveSystem() {
             const float jitterB = Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 22u) * 2.0f - 1.0f;
             base = base + tangent * (jitterA * jitterRadius) + waterNormal * (jitterB * jitterRadius * 0.42f);
 
-            const float land = SmoothStep(0.12f, 0.78f, rawLand);
-            const float landHeight =
-                land * (1.25f + center.w * 0.35f) +
-                land * land * 0.65f;
-            const float terrainHeight = landHeight * SmoothStep(0.35f, 0.78f, rawLand);
+            const float terrainHeight = centerHeight;
 
             const float yawToWater = std::atan2(waterNormal.x, waterNormal.z);
-            const int rootCount = 2 + static_cast<int>(Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 30u) < edgeFactor * 0.92f);
+            const int rootCount = 0;
             for (int n = 0; n < rootCount && mangroveRootInstances_.size() < kMaxRootInstances; ++n) {
                 const std::uint32_t salt = static_cast<std::uint32_t>(n * 37 + 31);
                 const float yawNoise = (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt) - 0.5f) * 1.05f;
@@ -3181,9 +5078,9 @@ bool CustomOceanApp::BuildMangroveSystem() {
             }
 
             const int canopyCount =
-                3 +
-                static_cast<int>(edgeFactor * 1.70f) +
-                static_cast<int>(Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 40u) < edgeFactor * 0.80f);
+                1 +
+                static_cast<int>(edgeFactor * 0.90f) +
+                static_cast<int>(Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 40u) < edgeFactor * 0.35f);
             for (int n = 0; n < canopyCount && mangroveCanopyInstances_.size() < kMaxCanopyInstances; ++n) {
                 const std::uint32_t salt = static_cast<std::uint32_t>(n * 41 + 41);
                 const float outward = (n % 2 == 0)
@@ -3193,9 +5090,9 @@ bool CustomOceanApp::BuildMangroveSystem() {
                     base +
                     waterNormal * outward +
                     tangent * ((Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt + 3u) - 0.5f) * jitterRadius * 1.9f);
-                const float sx = 3.0f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt + 4u) * 2.5f;
-                const float sz = 3.0f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt + 5u) * 2.5f;
-                const float sy = 0.90f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt + 6u) * 0.90f;
+                const float sx = 1.7f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt + 4u) * 1.4f;
+                const float sz = 1.7f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt + 5u) * 1.4f;
+                const float sy = 0.42f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt + 6u) * 0.45f;
                 const bool shadowSkirt = outward > 0.0f || n == 0;
                 const float green = 0.115f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), salt + 7u) * 0.070f;
                 const Vec3 tint = shadowSkirt
@@ -3213,25 +5110,21 @@ bool CustomOceanApp::BuildMangroveSystem() {
         }
     }
 
-    for (int z = 2; z < kRouteMapSize - 2 && mangroveCanopyInstances_.size() < kMaxCanopyInstances; z += 5) {
-        for (int x = 2; x < kRouteMapSize - 2 && mangroveCanopyInstances_.size() < kMaxCanopyInstances; x += 5) {
+    for (int z = 2; z < kRouteMapSize - 2 && palmInstances_.size() < kMaxPalmInstances; z += 5) {
+        for (int x = 2; x < kRouteMapSize - 2 && palmInstances_.size() < kMaxPalmInstances; x += 5) {
             const XMFLOAT4& center = texel(x, z);
-            const float rawLand = Saturate(center.y);
-            if (rawLand < 0.58f) {
+            const float centerHeight = RouteTerrainHeightRelativeToSeaMeters(center);
+            const float centerDistance = RouteSignedShoreDistanceMeters(center);
+            const float rawLand =
+                SmoothStep(0.0f, 42.0f, centerDistance) *
+                SmoothStep(0.02f, 0.26f, centerHeight);
+            if (centerHeight < 0.08f || centerDistance < 7.0f || rawLand < 0.20f) {
                 continue;
             }
 
             const float edgeReject =
-                SmoothStep(0.58f, 0.76f, rawLand) *
-                (1.0f - SmoothStep(0.98f, 1.01f, rawLand));
-            const float density =
-                0.16f +
-                edgeReject * 0.24f +
-                SmoothStep(0.74f, 0.95f, rawLand) * 0.18f;
-            if (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 71u) > density) {
-                continue;
-            }
-
+                SmoothStep(7.0f, 28.0f, centerDistance) *
+                (1.0f - SmoothStep(95.0f, 150.0f, centerDistance));
             const float u = static_cast<float>(x) / static_cast<float>(kRouteMapSize - 1);
             const float v = static_cast<float>(z) / static_cast<float>(kRouteMapSize - 1);
             Vec3 base(
@@ -3242,37 +5135,37 @@ bool CustomOceanApp::BuildMangroveSystem() {
             const float jitterZ = (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 73u) * 2.0f - 1.0f) * jitterRadius * 1.85f;
             base = base + Vec3(jitterX, 0.0f, jitterZ);
 
-            const float land = SmoothStep(0.12f, 0.78f, rawLand);
-            const float landHeight =
-                land * (1.25f + center.w * 0.35f) +
-                land * land * 0.65f;
-            const float terrainHeight = landHeight * SmoothStep(0.35f, 0.78f, rawLand);
-            const float crown = SmoothStep(0.70f, 0.98f, rawLand);
-            const float scaleBase = 1.52f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 74u) * 1.05f;
-            const float heightBoost = 1.0f + crown * (0.18f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 75u) * 0.42f);
-            const float green = 0.118f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 76u) * 0.095f;
-            const Vec3 tint(
-                0.043f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 77u) * 0.028f,
-                green,
-                0.030f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 78u) * 0.028f);
-            mangroveCanopyInstances_.push_back(makeInstance(
-                Vec3(base.x, terrainHeight + 1.14f + crown * 0.42f, base.z),
-                Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 79u) * kTwoPi,
-                Vec3(scaleBase * 1.32f, scaleBase * 0.92f * heightBoost, scaleBase * 1.06f),
-                tint));
+            const float terrainHeight = centerHeight;
+            const float crown = SmoothStep(24.0f, 90.0f, centerDistance);
 
-            if (rawLand > 0.78f &&
-                Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 81u) < 0.18f &&
-                mangroveCanopyInstances_.size() < kMaxCanopyInstances) {
-                const float towerScale = scaleBase * (0.82f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 82u) * 0.38f);
-                mangroveCanopyInstances_.push_back(makeInstance(
-                    Vec3(
-                        base.x + (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 83u) - 0.5f) * jitterRadius,
-                        terrainHeight + 1.92f,
-                        base.z + (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 84u) - 0.5f) * jitterRadius),
-                    Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 85u) * kTwoPi,
-                    Vec3(towerScale * 0.96f, towerScale * 1.36f, towerScale * 0.88f),
-                    Vec3(tint.x * 1.12f, tint.y * 1.10f, tint.z * 1.08f)));
+            if (!palmVertices_.empty() &&
+                !palmIndices_.empty() &&
+                palmInstances_.size() < kMaxPalmInstances &&
+                centerDistance > 9.0f) {
+                const float palmEdgeBlend =
+                    SmoothStep(9.0f, 30.0f, centerDistance) *
+                    (1.0f - SmoothStep(100.0f, 155.0f, centerDistance));
+                const float palmDensity =
+                    0.20f +
+                    palmEdgeBlend * 0.40f +
+                    SmoothStep(0.24f, 0.58f, centerHeight) * 0.18f;
+                if (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 171u) < palmDensity) {
+                    const float palmScale =
+                        0.82f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 172u) * 0.52f;
+                    const float leanYaw =
+                        Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 173u) * kTwoPi;
+                    const Vec3 palmOffset(
+                        (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 174u) - 0.5f) * jitterRadius * 1.10f,
+                        0.0f,
+                        (Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 175u) - 0.5f) * jitterRadius * 1.10f);
+                    const float tintWarmth =
+                        0.92f + Hash01(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z), 176u) * 0.18f;
+                    palmInstances_.push_back(makeInstance(
+                        Vec3(base.x + palmOffset.x, terrainHeight + 0.02f, base.z + palmOffset.z),
+                        leanYaw,
+                        Vec3(palmScale, palmScale * (1.0f + crown * 0.10f), palmScale),
+                        Vec3(tintWarmth, tintWarmth, tintWarmth)));
+                }
             }
         }
     }
@@ -3300,7 +5193,19 @@ bool CustomOceanApp::BuildMangroveSystem() {
             static_cast<std::uint32_t>(mangroveCanopyIndices_.size() * sizeof(std::uint32_t)),
             D3D11_BIND_INDEX_BUFFER,
             mangroveCanopyIndexBuffer_,
-            "CreateBuffer failed for mangrove canopy index buffer")) {
+            "CreateBuffer failed for mangrove canopy index buffer") ||
+        !CreateImmutableBuffer(
+            palmVertices_.data(),
+            static_cast<std::uint32_t>(palmVertices_.size() * sizeof(Vertex)),
+            D3D11_BIND_VERTEX_BUFFER,
+            palmVertexBuffer_,
+            "CreateBuffer failed for palm vertex buffer") ||
+        !CreateImmutableBuffer(
+            palmIndices_.data(),
+            static_cast<std::uint32_t>(palmIndices_.size() * sizeof(std::uint32_t)),
+            D3D11_BIND_INDEX_BUFFER,
+            palmIndexBuffer_,
+            "CreateBuffer failed for palm index buffer")) {
         return false;
     }
 
@@ -3320,6 +5225,15 @@ bool CustomOceanApp::BuildMangroveSystem() {
             D3D11_BIND_VERTEX_BUFFER,
             mangroveCanopyInstanceBuffer_,
             "CreateBuffer failed for mangrove canopy instance buffer")) {
+        return false;
+    }
+    if (!palmInstances_.empty() &&
+        !CreateImmutableBuffer(
+            palmInstances_.data(),
+            static_cast<std::uint32_t>(palmInstances_.size() * sizeof(MangroveInstance)),
+            D3D11_BIND_VERTEX_BUFFER,
+            palmInstanceBuffer_,
+            "CreateBuffer failed for palm instance buffer")) {
         return false;
     }
 
@@ -3455,13 +5369,23 @@ void CustomOceanApp::ApplyPreset(CustomOceanPreset preset) {
     const Vec3 boatPosition = simulator_.GetState().position;
     CustomOceanProfile profile = MakeCustomOceanProfile(preset);
     profile.currentVelocity = Vec3::Zero();
-    ApplyWindMode(profile);
+    if (preset != CustomOceanPreset::Still) {
+        ApplyWindMode(profile);
+    }
     if (staticWaterlineCalibration_) {
         ApplyStaticWaterlineCalibration(profile);
     }
     ocean_.SetProfile(profile);
     ocean_.WakeBuffer().Reset(boatPosition);
     waterVfx_.Reset();
+    if (device_ && !routeCpuData_.empty() && !BuildSurfDomainMesh()) {
+        // Preserve the running ocean if a hot preset rebuild fails; LastError()
+        // and the title/debug counters make the missing surf domain visible.
+        surfDomainVertices_.clear();
+        surfDomainIndices_.clear();
+        surfDomainVertexBuffer_.Reset();
+        surfDomainIndexBuffer_.Reset();
+    }
 }
 
 void CustomOceanApp::ApplyWindMode(CustomOceanProfile& profile) const {
@@ -3472,6 +5396,18 @@ void CustomOceanApp::ApplyWindMode(CustomOceanProfile& profile) const {
     case 1:
         profile.windSpeed = 0.0f;
         profile.windDirection = baseDirection;
+        profile.currentVelocity = Vec3::Zero();
+        profile.significantWaveHeight = 0.0f;
+        profile.amplitudeScale = 0.0f;
+        profile.chopScale = 0.0f;
+        profile.crestSharpness = 0.0f;
+        profile.swellHeight = 0.0f;
+        profile.swellComponentCount = 0;
+        profile.physicsComponentCount = 0;
+        profile.whitecapSlopeStart = 1.0f;
+        profile.whitecapSlopeFull = 1.0f;
+        profile.whitecapHeightStart = 1.0f;
+        profile.whitecapHeightFull = 1.0f;
         break;
     case 2:
         profile.windSpeed = std::max(presetWind, 18.0f);
@@ -3534,7 +5470,9 @@ void CustomOceanApp::ResetBoat() {
 
 RouteSampleCpu CustomOceanApp::SampleRouteCpu(const Vec3& worldPosition) const {
     RouteSampleCpu invalid;
-    invalid.depthMeters = routeDeepDepthMeters_;
+    invalid.terrainHeightRelativeToSeaMeters = -routeDeepDepthMeters_;
+    invalid.signedShoreDistanceMeters = -10000.0f;
+    invalid.derivedWaterDepthMeters = routeDeepDepthMeters_;
     if (!routeMapEnabled_ ||
         routeCpuData_.size() != static_cast<std::size_t>(kRouteMapSize * kRouteMapSize) ||
         routeSizeMeters_.x <= 0.0f ||
@@ -3564,17 +5502,22 @@ RouteSampleCpu CustomOceanApp::SampleRouteCpu(const Vec3& worldPosition) const {
     const XMFLOAT4& s10 = texel(x1, y0);
     const XMFLOAT4& s01 = texel(x0, y1);
     const XMFLOAT4& s11 = texel(x1, y1);
-    const auto bilinear = [&](float XMFLOAT4::*field) {
-        const float a = s00.*field + (s10.*field - s00.*field) * tx;
-        const float b = s01.*field + (s11.*field - s01.*field) * tx;
+    const auto bilinear = [&](const auto& accessor) {
+        const float v00 = accessor(s00);
+        const float v10 = accessor(s10);
+        const float v01 = accessor(s01);
+        const float v11 = accessor(s11);
+        const float a = v00 + (v10 - v00) * tx;
+        const float b = v01 + (v11 - v01) * tx;
         return a + (b - a) * ty;
     };
 
     RouteSampleCpu sample;
-    sample.depthMeters = bilinear(&XMFLOAT4::x);
-    sample.landMask = bilinear(&XMFLOAT4::y);
-    sample.material = bilinear(&XMFLOAT4::z);
-    sample.shore = bilinear(&XMFLOAT4::w);
+    sample.terrainHeightRelativeToSeaMeters = bilinear(RouteTerrainHeightRelativeToSeaMeters);
+    sample.signedShoreDistanceMeters = bilinear(RouteSignedShoreDistanceMeters);
+    sample.materialBlend = bilinear(RouteMaterialBlend);
+    sample.foamWetnessMask = bilinear(RouteFoamWetnessMask);
+    sample.derivedWaterDepthMeters = std::max(-sample.terrainHeightRelativeToSeaMeters, 0.0f);
     sample.valid = true;
     return sample;
 }
@@ -3593,20 +5536,61 @@ Vec3 CustomOceanApp::RouteShoreNormal(const Vec3& worldPosition) const {
     }
 
     const float invSpan = 1.0f / std::max(stepMeters * 2.0f, 1.0e-4f);
-    const Vec3 depthGradient(
-        (px.depthMeters - nx.depthMeters) * invSpan,
+    Vec3 normal(
+        (nx.signedShoreDistanceMeters - px.signedShoreDistanceMeters) * invSpan,
         0.0f,
-        (pz.depthMeters - nz.depthMeters) * invSpan);
-    const Vec3 landGradient(
-        (px.landMask - nx.landMask) * invSpan,
-        0.0f,
-        (pz.landMask - nz.landMask) * invSpan);
-
-    Vec3 normal = depthGradient - landGradient * 7.5f;
+        (nz.signedShoreDistanceMeters - pz.signedShoreDistanceMeters) * invSpan);
     if (LengthSquared(normal) < 1.0e-8f) {
-        normal = Vec3(worldPosition.x - 930.0f, 0.0f, worldPosition.z - 330.0f);
+        normal = Vec3(worldPosition.x, 0.0f, worldPosition.z - 760.0f);
     }
     return NormalizeOr(ProjectOnPlane(normal, Vec3::Up()), Vec3::Zero());
+}
+
+Vec3 CustomOceanApp::RouteTerrainNormal(const Vec3& worldPosition) const {
+    const float texelMeters = std::max(
+        std::max(routeSizeMeters_.x, routeSizeMeters_.y) / static_cast<float>(kRouteMapSize),
+        1.0f);
+    const float stepMeters = std::max(texelMeters * 1.50f, 4.0f);
+    const RouteSampleCpu px = SampleRouteCpu(worldPosition + Vec3(stepMeters, 0.0f, 0.0f));
+    const RouteSampleCpu nx = SampleRouteCpu(worldPosition - Vec3(stepMeters, 0.0f, 0.0f));
+    const RouteSampleCpu pz = SampleRouteCpu(worldPosition + Vec3(0.0f, 0.0f, stepMeters));
+    const RouteSampleCpu nz = SampleRouteCpu(worldPosition - Vec3(0.0f, 0.0f, stepMeters));
+    if (!px.valid || !nx.valid || !pz.valid || !nz.valid) {
+        return Vec3::Up();
+    }
+
+    const float invSpan = 1.0f / std::max(stepMeters * 2.0f, 1.0e-4f);
+    const float dhdx =
+        (px.terrainHeightRelativeToSeaMeters - nx.terrainHeightRelativeToSeaMeters) * invSpan;
+    const float dhdz =
+        (pz.terrainHeightRelativeToSeaMeters - nz.terrainHeightRelativeToSeaMeters) * invSpan;
+    return NormalizeOr(Vec3(-dhdx, 1.0f, -dhdz), Vec3::Up());
+}
+
+RouteLandSurfaceSample CustomOceanApp::SampleRouteLandSurface(const Vec3& worldPosition) const {
+    RouteLandSurfaceSample surface;
+    const RouteSampleCpu route = SampleRouteCpu(worldPosition);
+    if (!route.valid) {
+        return surface;
+    }
+
+    const float meanWaterHeight = ocean_.GetProfile().meanHeight;
+    const float dryLand =
+        SmoothStep(0.0f, 30.0f, route.signedShoreDistanceMeters) *
+        SmoothStep(0.02f, 0.22f, route.terrainHeightRelativeToSeaMeters);
+    const float wetness = route.foamWetnessMask * (1.0f - SmoothStep(0.35f, 1.40f, route.terrainHeightRelativeToSeaMeters));
+    const float drySandFriction = 0.82f;
+    const float wetSandFriction = 0.48f;
+    const float seabedFriction = 0.18f;
+
+    surface.valid = true;
+    surface.groundY = meanWaterHeight + route.terrainHeightRelativeToSeaMeters;
+    surface.terrainHeightRelativeToSeaMeters = route.terrainHeightRelativeToSeaMeters;
+    surface.signedShoreDistanceMeters = route.signedShoreDistanceMeters;
+    surface.normal = RouteTerrainNormal(worldPosition);
+    const float sandFriction = drySandFriction + (wetSandFriction - drySandFriction) * Saturate(wetness);
+    surface.friction = seabedFriction + (sandFriction - seabedFriction) * dryLand;
+    return surface;
 }
 
 void CustomOceanApp::ApplyRouteGrounding(float dt) {
@@ -3633,97 +5617,209 @@ void CustomOceanApp::ApplyRouteGrounding(float dt) {
     const float keelY =
         preset_.hullDimensions.transomChineY -
         std::tan(Radians(preset_.hullDimensions.deadriseDegrees)) * halfBeam;
-    const std::array<Vec3, 7> footprint = {
-        Vec3(0.0f, keelY + preset_.hullDimensions.bowKeelRise * 0.34f, length * 0.43f),
+    const std::array<Vec3, 13> footprint = {
+        Vec3(0.0f, keelY + preset_.hullDimensions.bowKeelRise * 0.42f, length * 0.48f),
+        Vec3(0.0f, keelY + preset_.hullDimensions.bowKeelRise * 0.20f, length * 0.30f),
         Vec3(0.0f, keelY, length * 0.10f),
-        Vec3(0.0f, keelY, -length * 0.42f),
+        Vec3(0.0f, keelY, -length * 0.16f),
+        Vec3(0.0f, keelY, -length * 0.45f),
+        Vec3(-beam * 0.34f, preset_.hullDimensions.transomChineY + 0.04f, length * 0.30f),
+        Vec3(beam * 0.34f, preset_.hullDimensions.transomChineY + 0.04f, length * 0.30f),
         Vec3(-beam * 0.43f, preset_.hullDimensions.transomChineY + 0.02f, length * 0.05f),
         Vec3(beam * 0.43f, preset_.hullDimensions.transomChineY + 0.02f, length * 0.05f),
-        Vec3(-beam * 0.40f, preset_.hullDimensions.transomChineY, -length * 0.40f),
-        Vec3(beam * 0.40f, preset_.hullDimensions.transomChineY, -length * 0.40f),
+        Vec3(-beam * 0.43f, preset_.hullDimensions.transomChineY, -length * 0.20f),
+        Vec3(beam * 0.43f, preset_.hullDimensions.transomChineY, -length * 0.20f),
+        Vec3(-beam * 0.40f, preset_.hullDimensions.transomChineY, -length * 0.43f),
+        Vec3(beam * 0.40f, preset_.hullDimensions.transomChineY, -length * 0.43f),
     };
 
-    const float meanWaterHeight = ocean_.GetProfile().meanHeight;
-    Vec3 shoreNormalSum = Vec3::Zero();
-    float shoreContact = 0.0f;
-    float bottomContact = 0.0f;
-    float verticalCorrection = 0.0f;
+    std::array<RouteContactPoint, footprint.size()> contacts{};
+    std::size_t contactCount = 0;
+    float beachContact = 0.0f;
+    float maxPenetration = 0.0f;
+    Vec3 correctionNormal = Vec3::Zero();
 
     for (const Vec3& localPoint : footprint) {
         const Vec3 point = transformPoint(localPoint);
-        const RouteSampleCpu sample = SampleRouteCpu(point);
-        if (!sample.valid) {
+        const RouteLandSurfaceSample surface = SampleRouteLandSurface(point);
+        if (!surface.valid) {
             continue;
         }
 
-        const float land = SmoothStep(0.36f, 0.72f, sample.landMask);
-        const float seabedY = meanWaterHeight - sample.depthMeters;
-        const float landY = meanWaterHeight + 0.08f + sample.shore * 1.12f;
-        const float groundY = land > 0.01f ? std::max(seabedY, landY) : seabedY;
-        const float penetration = groundY + 0.05f - point.y;
-        const float bottom = SmoothStep(0.02f, 0.54f, penetration);
-        if (land <= 0.0f && bottom <= 0.0f) {
+        const float penetration = surface.groundY + 0.055f - point.y;
+        if (penetration <= 0.0f || contactCount >= contacts.size()) {
             continue;
         }
 
-        const Vec3 normal = RouteShoreNormal(point);
-        if (LengthSquared(normal) > 1.0e-8f) {
-            shoreNormalSum += normal * (land + bottom * 0.22f);
-        }
-        shoreContact = std::max(shoreContact, land);
-        bottomContact = std::max(bottomContact, bottom);
-        verticalCorrection = std::max(verticalCorrection, penetration * std::max(bottom, land * 0.60f));
+        const float dryLand =
+            SmoothStep(0.0f, 30.0f, surface.signedShoreDistanceMeters) *
+            SmoothStep(0.02f, 0.22f, surface.terrainHeightRelativeToSeaMeters);
+        contacts[contactCount++] = RouteContactPoint{
+            point,
+            NormalizeOr(surface.normal, Vec3::Up()),
+            penetration,
+            surface.friction,
+            dryLand};
+        beachContact = std::max(beachContact, dryLand);
+        maxPenetration = std::max(maxPenetration, penetration);
+        correctionNormal += NormalizeOr(surface.normal, Vec3::Up()) * Clamp(penetration, 0.0f, 0.35f);
     }
 
-    const float contact = std::max(shoreContact, bottomContact);
-    if (contact <= 0.0f) {
+    if (contactCount == 0) {
         return;
     }
 
-    const Vec3 shoreNormal = NormalizeOr(shoreNormalSum, Vec3::Zero());
-    Vec3 horizontalVelocity = ProjectOnPlane(body.linearVelocity, Vec3::Up());
-    if (LengthSquared(shoreNormal) > 1.0e-8f && shoreContact > 0.01f) {
-        const float intoShore = Dot(horizontalVelocity, shoreNormal);
-        if (intoShore < 0.0f) {
-            body.linearVelocity -= shoreNormal * (intoShore * Clamp(0.70f + shoreContact * 0.24f, 0.0f, 0.96f));
+    const Vec3 centerOfMassWorld = body.CenterOfMassWorld();
+    const float gravity = std::max(hydro_.GetParams().gravity, 0.1f);
+    const float restingImpulseShare =
+        body.mass * gravity * dt / static_cast<float>(std::max<std::size_t>(contactCount, 1));
+    const auto pointVelocity = [&](const Vec3& pointWorld) {
+        return body.linearVelocity + Cross(body.angularVelocity, pointWorld - centerOfMassWorld);
+    };
+
+    for (int iteration = 0; iteration < 5; ++iteration) {
+        for (std::size_t i = 0; i < contactCount; ++i) {
+            const RouteContactPoint& contact = contacts[i];
+            const Vec3 normal = NormalizeOr(contact.normal, Vec3::Up());
+            const Vec3 velocity = pointVelocity(contact.point);
+            const float normalVelocity = Dot(velocity, normal);
+            const float biasVelocity = Clamp(contact.penetration * 0.26f / dt, 0.0f, 1.35f);
+            const float normalRemove = biasVelocity - normalVelocity;
+            float normalImpulseMagnitude = 0.0f;
+            if (normalRemove > 0.0f) {
+                const float denominator = ContactEffectiveMassDenominator(
+                    body,
+                    preset_.simulatorConfig,
+                    centerOfMassWorld,
+                    contact.point,
+                    normal);
+                normalImpulseMagnitude = Clamp(
+                    normalRemove / denominator,
+                    0.0f,
+                    body.mass * 0.42f);
+                ApplyImpulseAtPoint(
+                    body,
+                    preset_.simulatorConfig,
+                    centerOfMassWorld,
+                    contact.point,
+                    normal * normalImpulseMagnitude);
+            }
+
+            const Vec3 postNormalVelocity = pointVelocity(contact.point);
+            const Vec3 tangentVelocity = ProjectOnPlane(postNormalVelocity, normal);
+            const float tangentSpeed = Length(tangentVelocity);
+            if (tangentSpeed > 1.0e-4f) {
+                const Vec3 tangentDirection = tangentVelocity / tangentSpeed;
+                const float tangentDenominator = ContactEffectiveMassDenominator(
+                    body,
+                    preset_.simulatorConfig,
+                    centerOfMassWorld,
+                    contact.point,
+                    tangentDirection);
+                const float normalBudget = normalImpulseMagnitude + restingImpulseShare * 0.58f;
+                const float frictionImpulseMagnitude = std::min(
+                    tangentSpeed / tangentDenominator,
+                    normalBudget * Clamp(contact.friction, 0.05f, 1.10f));
+                ApplyImpulseAtPoint(
+                    body,
+                    preset_.simulatorConfig,
+                    centerOfMassWorld,
+                    contact.point,
+                    tangentDirection * -frictionImpulseMagnitude);
+            }
         }
-        const float pushMeters =
-            Clamp(shoreContact * 0.030f + std::max(-intoShore, 0.0f) * dt * 0.72f, 0.0f, 0.16f);
-        body.position += shoreNormal * pushMeters;
     }
 
-    if (verticalCorrection > 0.0f) {
-        body.position.y += Clamp(verticalCorrection * 0.58f, 0.0f, 0.14f);
-        if (body.linearVelocity.y < 0.0f) {
-            body.linearVelocity.y *= 1.0f - Clamp(bottomContact * 0.88f, 0.0f, 0.92f);
-        }
-    }
+    const Vec3 positionalNormal = NormalizeOr(correctionNormal, Vec3::Up());
+    body.position += positionalNormal * Clamp((maxPenetration - 0.018f) * 0.22f, 0.0f, 0.075f);
+    body.angularVelocity *= 1.0f - Clamp((0.45f + beachContact * 1.10f) * dt, 0.0f, 0.035f);
+}
 
-    horizontalVelocity = ProjectOnPlane(body.linearVelocity, Vec3::Up());
-    const float horizontalDamping = Clamp(bottomContact * 0.045f + shoreContact * 0.075f, 0.0f, 0.16f);
-    body.linearVelocity -= horizontalVelocity * horizontalDamping;
-    body.angularVelocity *= 1.0f - Clamp(contact * 0.070f, 0.0f, 0.14f);
+RenderedHullContact CustomOceanApp::ComputeRenderedHullContact() const {
+    const RigidBodyState& body = simulator_.GetState();
+    const Vec3 basisRight = NormalizeOr(body.orientation.Rotate(Vec3::Right()), Vec3::Right());
+    const Vec3 basisUp = NormalizeOr(body.orientation.Rotate(Vec3::Up()), Vec3::Up());
+    const Vec3 basisForward = NormalizeOr(body.orientation.Rotate(Vec3::Forward()), Vec3::Forward());
+    const Quat visualPitch =
+        Quat::FromAxisAngle(Vec3::Right(), preset_.visualMeshPitchOffsetRadians);
+    const auto transformVisualPoint = [&](const Vec3& local) {
+        const Vec3 visualLocal = visualPitch.Rotate(local) + preset_.visualMeshLocalOffset;
+        return body.position +
+            basisRight * visualLocal.x +
+            basisUp * visualLocal.y +
+            basisForward * visualLocal.z;
+    };
+
+    const float length = std::max(preset_.hullDimensions.length, 1.0f);
+    const float beam = std::max(preset_.hullDimensions.beam, 0.5f);
+    const float halfBeam = beam * 0.5f;
+    const float keelY =
+        preset_.hullDimensions.transomChineY -
+        std::tan(Radians(preset_.hullDimensions.deadriseDegrees)) * halfBeam;
+
+    const auto probeContact = [&](const Vec3& localProbe) {
+        const Vec3 probe = transformVisualPoint(localProbe);
+        const WaterSample sample = ocean_.Sample(probe);
+        const float visualDepth = sample.height - probe.y;
+        return SmoothStep(-0.045f, 0.18f, visualDepth);
+    };
+    const auto zoneContact = [&](const auto& probes) {
+        float contactSum = 0.0f;
+        float contactMax = 0.0f;
+        for (const Vec3& localProbe : probes) {
+            const float contact = probeContact(localProbe);
+            contactSum += contact;
+            contactMax = std::max(contactMax, contact);
+        }
+        const float meanContact = contactSum / static_cast<float>(probes.size());
+        return Saturate(contactMax * 0.72f + meanContact * 0.48f);
+    };
+
+    const std::array<Vec3, 4> aftProbes = {{
+        Vec3(0.0f, keelY, -length * 0.48f),
+        Vec3(-beam * 0.40f, preset_.hullDimensions.transomChineY, -length * 0.40f),
+        Vec3(beam * 0.40f, preset_.hullDimensions.transomChineY, -length * 0.40f),
+        Vec3(0.0f, keelY, -length * 0.32f),
+    }};
+    const std::array<Vec3, 4> midProbes = {{
+        Vec3(0.0f, keelY, -length * 0.18f),
+        Vec3(0.0f, keelY, length * 0.02f),
+        Vec3(-beam * 0.43f, preset_.hullDimensions.transomChineY + 0.02f, length * 0.05f),
+        Vec3(beam * 0.43f, preset_.hullDimensions.transomChineY + 0.02f, length * 0.05f),
+    }};
+    const std::array<Vec3, 4> foreProbes = {{
+        Vec3(0.0f, keelY + preset_.hullDimensions.bowKeelRise * 0.34f, length * 0.43f),
+        Vec3(0.0f, keelY + preset_.hullDimensions.bowKeelRise * 0.18f, length * 0.28f),
+        Vec3(-beam * 0.30f, preset_.hullDimensions.transomChineY + 0.06f, length * 0.28f),
+        Vec3(beam * 0.30f, preset_.hullDimensions.transomChineY + 0.06f, length * 0.28f),
+    }};
+
+    RenderedHullContact contact;
+    contact.aft = zoneContact(aftProbes);
+    contact.mid = zoneContact(midProbes);
+    contact.fore = zoneContact(foreProbes);
+    contact.total = std::max(contact.aft, std::max(contact.mid, contact.fore));
+    return contact;
 }
 
 void CustomOceanApp::FixedStep() {
+    const bool stillWater = currentPreset_ == CustomOceanPreset::Still;
     ocean_.AdvanceTime(kPhysicsDt);
     ocean_.WakeBuffer().Recenter(simulator_.GetState().position);
     ocean_.WakeBuffer().Advance(kPhysicsDt, ocean_.GetProfile());
 
     simulator_.Step(hydro_, input_, kPhysicsDt, ocean_);
     ApplyRouteGrounding(kPhysicsDt);
-    const RigidBodyState& body = simulator_.GetState();
-    const Vec3 forward =
-        NormalizeOr(ProjectOnPlane(body.orientation.Rotate(Vec3::Forward()), Vec3::Up()), Vec3::Forward());
-    const float speed = Length(ProjectOnPlane(body.linearVelocity, Vec3::Up()));
-    ocean_.WakeBuffer().AddHullMask(
-        body.position + forward * (preset_.hullDimensions.length * 0.02f),
-        forward,
-        preset_.hullDimensions.length * Clamp(0.72f + speed * 0.006f, 0.72f, 0.88f),
-        preset_.hullDimensions.beam * Clamp(0.50f + speed * 0.004f, 0.50f, 0.66f));
-    if (!staticWaterlineCalibration_) {
+    const RenderedHullContact hullContact = ComputeRenderedHullContact();
+    liveHullContact01_ = hullContact.total;
+    liveHullAftContact01_ = hullContact.aft;
+    liveHullMidContact01_ = hullContact.mid;
+    liveHullForeContact01_ = hullContact.fore;
+    if (!staticWaterlineCalibration_ && !stillWater) {
         UpdateVfx(kPhysicsDt);
         EmitKelvinWakeSplats(kPhysicsDt);
+    } else if (stillWater) {
+        wakeSplatDistance_ = 0.0f;
     }
 }
 
@@ -3745,21 +5841,62 @@ void CustomOceanApp::UpdateVfx(float dt) {
     waterVfx_.Update(vfxInput);
     EmitWaveCrestSpray(dt);
 
+    const bool anyHullSurfaceContact = liveHullContact01_ > 0.12f;
+    const bool aftSurfaceContact = liveHullAftContact01_ > 0.12f;
+    if (!anyHullSurfaceContact) {
+        return;
+    }
+
     const Vec3 forward =
         NormalizeOr(ProjectOnPlane(body.orientation.Rotate(Vec3::Forward()), Vec3::Up()), Vec3::Forward());
     const Vec3 right = NormalizeOr(Cross(Vec3::Up(), forward), Vec3::Right());
     const float speed = std::max(debug.speedThroughWater, Length(ProjectOnPlane(body.linearVelocity, Vec3::Up())));
-    const float speedWidthScale = Clamp(0.82f + speed * 0.026f, 0.82f, 1.85f);
-    const float speedLengthScale = Clamp(0.88f + speed * 0.044f, 0.88f, 2.45f);
-    const float speedFoamScale = Clamp(std::exp(std::max(speed - 7.0f, 0.0f) * 0.048f), 0.86f, 3.25f);
+    const float speedWidthScale = Clamp(0.68f + speed * 0.010f, 0.68f, 1.08f);
+    const float speedLengthScale = Clamp(0.78f + speed * 0.015f, 0.78f, 1.36f);
+    const float speedFoamScale = Clamp(0.34f + speed * 0.006f, 0.34f, 0.68f);
     const float speedEnergyScale = Clamp(0.72f + speed * 0.050f, 0.72f, 2.65f);
     const float spreadScale = SmoothStep(8.0f, 30.0f, speed) * 0.42f;
-
+    const auto isAttachedWakeEffect = [](BoatWaterEffectKind kind) {
+        return kind == BoatWaterEffectKind::RunningSurface ||
+            kind == BoatWaterEffectKind::Chine ||
+            kind == BoatWaterEffectKind::WakeArm ||
+            kind == BoatWaterEffectKind::SternWave ||
+            kind == BoatWaterEffectKind::WakeRipple ||
+            kind == BoatWaterEffectKind::Propeller ||
+            kind == BoatWaterEffectKind::Wash;
+    };
     for (const BoatWaterFoamSplat& splat : waterVfx_.GetFoamSplats()) {
+        if (!aftSurfaceContact && isAttachedWakeEffect(splat.kind)) {
+            continue;
+        }
         BoatWaterFoamSplat scaled = splat;
         scaled.radius *= speedWidthScale;
         scaled.stretch *= speedLengthScale;
-        scaled.intensity = Saturate(splat.intensity * speedFoamScale);
+        float kindScale = 0.42f;
+        if (scaled.kind == BoatWaterEffectKind::RunningSurface) {
+            kindScale = 0.12f;
+            scaled.radius *= 0.62f;
+            scaled.stretch *= 0.62f;
+        } else if (scaled.kind == BoatWaterEffectKind::WakeArm ||
+                   scaled.kind == BoatWaterEffectKind::SternWave ||
+                   scaled.kind == BoatWaterEffectKind::WakeRipple) {
+            kindScale = 0.16f;
+            scaled.radius *= 0.64f;
+            scaled.stretch *= 0.74f;
+        } else if (scaled.kind == BoatWaterEffectKind::Chine) {
+            kindScale = 0.30f;
+            scaled.radius *= 0.72f;
+            scaled.stretch *= 0.74f;
+        } else if (scaled.kind == BoatWaterEffectKind::Bow ||
+                   scaled.kind == BoatWaterEffectKind::Entry ||
+                   scaled.kind == BoatWaterEffectKind::Propeller ||
+                   scaled.kind == BoatWaterEffectKind::Wash) {
+            kindScale = 0.48f;
+        }
+        scaled.intensity = Saturate(splat.intensity * speedFoamScale * kindScale);
+        if (scaled.intensity <= 0.015f) {
+            continue;
+        }
         if (scaled.kind == BoatWaterEffectKind::Bow ||
             scaled.kind == BoatWaterEffectKind::Chine ||
             scaled.kind == BoatWaterEffectKind::WakeArm) {
@@ -3772,6 +5909,9 @@ void CustomOceanApp::UpdateVfx(float dt) {
         ocean_.WakeBuffer().AddFoamSplat(scaled);
     }
     for (const BoatWaterDisturbanceImpulse& impulse : waterVfx_.GetDisturbanceImpulses()) {
+        if (!aftSurfaceContact && isAttachedWakeEffect(impulse.kind)) {
+            continue;
+        }
         BoatWaterDisturbanceImpulse scaled = impulse;
         scaled.radius *= Clamp(0.90f + speed * 0.022f, 0.90f, 1.72f);
         scaled.strength = Clamp(impulse.strength * speedEnergyScale, -1.0f, 1.0f);
@@ -3922,6 +6062,12 @@ void CustomOceanApp::EmitKelvinWakeSplats(float dt) {
         return;
     }
 
+    const bool aftSurfaceContact = liveHullAftContact01_ > 0.12f;
+    if (!aftSurfaceContact) {
+        wakeSplatDistance_ = 0.0f;
+        return;
+    }
+
     wakeSplatDistance_ += speed * dt;
     const float spacing = Clamp(1.25f + speed * 0.030f, 1.25f, 2.25f);
     if (wakeSplatDistance_ < spacing) {
@@ -3936,7 +6082,7 @@ void CustomOceanApp::EmitKelvinWakeSplats(float dt) {
     const float foamScale = Clamp(std::exp(std::max(speed - 7.0f, 0.0f) * 0.052f), 0.80f, 3.60f);
     const float spreadDegrees = 4.5f + speedBlend * 4.0f + Clamp((speed - 14.0f) * 0.26f, 0.0f, 5.0f);
     const float beam = preset_.hullDimensions.beam;
-    const Vec3 stern = body.position - forward * (preset_.hullDimensions.length * 0.43f);
+    const Vec3 stern = body.position - forward * (preset_.hullDimensions.length * 0.58f);
     const float jitter = (Random01(rngState_) - 0.5f) * beam * 0.12f;
     const Vec3 right = NormalizeOr(Cross(Vec3::Up(), forward), Vec3::Right());
 
@@ -3989,10 +6135,17 @@ void CustomOceanApp::EmitKelvinWakeSplats(float dt) {
 
 void CustomOceanApp::Update(float dt) {
     const float speed = Length(ProjectOnPlane(simulator_.GetState().linearVelocity, Vec3::Up()));
+    const RenderedHullContact hullContact = ComputeRenderedHullContact();
+    liveHullContact01_ = hullContact.total;
+    liveHullAftContact01_ = hullContact.aft;
+    liveHullMidContact01_ = hullContact.mid;
+    liveHullForeContact01_ = hullContact.fore;
     if (staticWaterlineCalibration_) {
         input_.throttle = 0.0f;
         input_.steering = 0.0f;
         input_.trim = 0.0f;
+        input_.trimTabs = 0.0f;
+        input_.trimTabBalance = 0.0f;
         manualTrimOffset_ = 0.0f;
     } else {
         input_.throttle = keyReverse_ ? -1.0f : (keyForward_ ? 1.0f : 0.0f);
@@ -4000,7 +6153,16 @@ void CustomOceanApp::Update(float dt) {
         manualTrimOffset_ += (keyTrimUp_ ? 1.0f : 0.0f) * dt * 0.45f;
         manualTrimOffset_ -= (keyTrimDown_ ? 1.0f : 0.0f) * dt * 0.45f;
         manualTrimOffset_ = Clamp(manualTrimOffset_, -0.22f, 0.22f);
-        input_.trim = Clamp(0.040f + 0.125f * SmoothStep(10.0f, 26.0f, speed) + manualTrimOffset_, -0.22f, 0.36f);
+        const float scheduledTrim =
+            Clamp(0.035f + 0.095f * SmoothStep(8.0f, 32.0f, speed) + manualTrimOffset_, -0.22f, 0.42f);
+        const float trimOutAuthority = SmoothStep(0.10f, 0.46f, liveHullAftContact01_);
+        input_.trim = scheduledTrim > 0.0f
+            ? scheduledTrim * trimOutAuthority
+            : scheduledTrim;
+        const float planingRelief =
+            SmoothStep(0.75f, 1.20f, hydro_.GetLastDebugState().lengthFroude);
+        input_.trimTabs = 0.16f * (1.0f - planingRelief);
+        input_.trimTabBalance = 0.0f;
     }
 
     physicsAccumulator_ += std::min(dt, 0.05f);
@@ -4031,6 +6193,13 @@ void CustomOceanApp::UpdateCameraMatrix() {
         const Vec3 right = NormalizeOr(Cross(Vec3::Up(), forward), Vec3::Right());
         eye = body.position + right * 58.0f - forward * 3.5f + Vec3::Up() * 13.5f;
         target = body.position + forward * 1.5f + Vec3::Up() * 1.15f;
+    } else if (cameraMode_ == CameraMode::CoastInspect) {
+        const Vec3 shoreward = NormalizeOr(
+            -RouteShoreNormal(body.position),
+            forward);
+        const Vec3 coastRight = NormalizeOr(Cross(Vec3::Up(), shoreward), Vec3::Right());
+        eye = body.position - shoreward * 105.0f + coastRight * 115.0f + Vec3::Up() * 145.0f;
+        target = body.position + shoreward * 92.0f + Vec3::Up() * 0.5f;
     } else {
         const Vec3 chaseDirection =
             NormalizeOr(Quat::FromAxisAngle(Vec3::Up(), cameraYawOffset_).Rotate(-forward), -forward);
@@ -4232,6 +6401,19 @@ void CustomOceanApp::UpdateOceanGpuResources() {
         kOceanFogEndMeters,
         kOceanDetailFadeStartMeters,
         kOceanDetailFadeEndMeters);
+    constants.visualDebugParams = XMFLOAT4(
+        squallDebugView_ ? 1.0f : 0.0f,
+        coastlineDebugView_ ? 1.0f : 0.0f,
+        0.0f,
+        0.0f);
+    const NearShoreWaveModel& nearShoreWaves = ocean_.GetNearShoreWaveModel();
+    constants.nearShoreParams = nearShoreWaves.IsValid()
+        ? XMFLOAT4(
+              nearShoreWaves.GetAngularFrequency(),
+              nearShoreWaves.EstimateHorizontalRunupMeters(),
+              nearShoreWaves.GetDeepWaterWavelengthMeters(),
+              nearShoreWaves.GetProfile().significantWaveHeight)
+        : XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
 
     for (int i = 0; i < componentCount; ++i) {
         const CustomOceanComponent& component = components[static_cast<std::size_t>(i)];
@@ -4323,6 +6505,356 @@ void CustomOceanApp::BuildSprayVertices() {
     sprayVertices_.clear();
     sprayVertices_.reserve(kMaxSprayVertices);
 
+    const auto waterSurfacePoint = [&](const Vec3& world) {
+        const WaterSample sample = ocean_.Sample(world);
+        return Vec3(world.x, sample.height + 0.045f, world.z);
+    };
+
+    const auto pushVertex = [&](const Vec3& position, const Vec3& normal, const Vec3& color, float alpha, float u, float v) {
+        sprayVertices_.push_back(Vertex{
+            position.x,
+            position.y,
+            position.z,
+            normal.x,
+            normal.y,
+            normal.z,
+            color.x,
+            color.y,
+            color.z,
+            alpha,
+            u,
+            v});
+    };
+
+    const auto pushTriangle = [&](const Vec3& a,
+                                  const Vec3& b,
+                                  const Vec3& c,
+                                  const Vec3& normal,
+                                  const Vec3& color,
+                                  float alphaA,
+                                  float alphaB,
+                                  float alphaC,
+                                  const Vec3& uvA,
+                                  const Vec3& uvB,
+                                  const Vec3& uvC) {
+        if (sprayVertices_.size() + 3u > kMaxSprayVertices) {
+            return;
+        }
+        const Vec3 cleanNormal = NormalizeOr(normal, Vec3::Up());
+        pushVertex(a, cleanNormal, color, alphaA, uvA.x, uvA.y);
+        pushVertex(b, cleanNormal, color, alphaB, uvB.x, uvB.y);
+        pushVertex(c, cleanNormal, color, alphaC, uvC.x, uvC.y);
+    };
+
+    const auto addWaterFoamSplat = [&](const Vec3& center,
+                                       const Vec3& forward,
+                                       const Vec3& right,
+                                       float halfLength,
+                                       float halfWidth,
+                                       const Vec3& color,
+                                       float alpha,
+                                       float seed) {
+        alpha = Saturate(alpha);
+        if (alpha <= 0.018f || halfLength <= 0.02f || halfWidth <= 0.02f) {
+            return;
+        }
+
+        const Vec3 f = NormalizeOr(ProjectOnPlane(forward, Vec3::Up()), Vec3::Forward());
+        const Vec3 r = NormalizeOr(ProjectOnPlane(right, Vec3::Up()), Vec3::Right());
+        const Vec3 c = waterSurfacePoint(center);
+        constexpr int kSegments = 10;
+        std::array<Vec3, kSegments> ring{};
+        std::array<Vec3, kSegments> uvRing{};
+        for (int i = 0; i < kSegments; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(kSegments);
+            const float angle = t * 2.0f * Pi;
+            const float ca = std::cos(angle);
+            const float sa = std::sin(angle);
+            const float jitter =
+                0.76f + 0.30f *
+                (0.5f + 0.5f * std::sin(seed + static_cast<float>(i) * 5.113f));
+            const float frontScale =
+                halfLength * (0.90f + 0.14f * std::sin(seed * 0.73f + static_cast<float>(i) * 2.071f));
+            const float sideScale =
+                halfWidth * (0.86f + 0.16f * std::cos(seed * 0.41f + static_cast<float>(i) * 3.719f));
+            ring[static_cast<std::size_t>(i)] =
+                waterSurfacePoint(center + f * (ca * frontScale * jitter) +
+                    r * (sa * sideScale * jitter));
+            uvRing[static_cast<std::size_t>(i)] = Vec3(0.5f + ca * 0.5f, 0.5f + sa * 0.5f, 0.0f);
+        }
+
+        const Vec3 uvCenter(0.5f, 0.5f, 0.0f);
+        const float edgeAlpha = alpha * 0.06f;
+        for (int i = 0; i < kSegments; ++i) {
+            pushTriangle(
+                c,
+                ring[static_cast<std::size_t>(i)],
+                ring[static_cast<std::size_t>((i + 1) % kSegments)],
+                Vec3::Up(),
+                color,
+                alpha,
+                edgeAlpha,
+                edgeAlpha,
+                uvCenter,
+                uvRing[static_cast<std::size_t>(i)],
+                uvRing[static_cast<std::size_t>((i + 1) % kSegments)]);
+        }
+    };
+
+    const auto addBillboardSplat = [&](const Vec3& center,
+                                       const Vec3& billboardRight,
+                                       const Vec3& billboardUp,
+                                       float halfWidth,
+                                       float halfHeight,
+                                       const Vec3& color,
+                                       float alpha,
+                                       float seed) {
+        alpha = Saturate(alpha);
+        if (alpha <= 0.018f || halfWidth <= 0.02f || halfHeight <= 0.02f) {
+            return;
+        }
+
+        const Vec3 r = NormalizeOr(billboardRight, Vec3::Right());
+        const Vec3 u = NormalizeOr(billboardUp, Vec3::Up());
+        const Vec3 n = NormalizeOr(Cross(r, u), Vec3::Forward());
+        constexpr int kSegments = 10;
+        std::array<Vec3, kSegments> ring{};
+        std::array<Vec3, kSegments> uvRing{};
+        for (int i = 0; i < kSegments; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(kSegments);
+            const float angle = t * 2.0f * Pi;
+            const float ca = std::cos(angle);
+            const float sa = std::sin(angle);
+            const float jitter =
+                0.78f + 0.28f *
+                (0.5f + 0.5f * std::sin(seed + static_cast<float>(i) * 4.619f));
+            ring[static_cast<std::size_t>(i)] =
+                center +
+                r * (ca * halfWidth * jitter) +
+                u * (sa * halfHeight * jitter);
+            uvRing[static_cast<std::size_t>(i)] = Vec3(0.5f + ca * 0.5f, 0.5f + sa * 0.5f, 0.0f);
+        }
+
+        const Vec3 uvCenter(0.5f, 0.5f, 0.0f);
+        const float edgeAlpha = alpha * 0.04f;
+        for (int i = 0; i < kSegments; ++i) {
+            pushTriangle(
+                center,
+                ring[static_cast<std::size_t>(i)],
+                ring[static_cast<std::size_t>((i + 1) % kSegments)],
+                n,
+                color,
+                alpha,
+                edgeAlpha,
+                edgeAlpha,
+                uvCenter,
+                uvRing[static_cast<std::size_t>(i)],
+                uvRing[static_cast<std::size_t>((i + 1) % kSegments)]);
+        }
+    };
+
+    const auto addFoamPatchVisual = [&](const BoatFoamPatch& patch) {
+        const float life = Saturate(1.0f - patch.age / std::max(patch.lifetime, 0.01f));
+        const float alpha = Saturate(patch.intensity) * life * SmoothStep(0.0f, 0.12f, life);
+        if (alpha <= 0.022f) {
+            return;
+        }
+
+        const Vec3 foamWhite(0.98f, 1.00f, 1.00f);
+        const Vec3 foamMist(0.84f, 0.97f, 0.99f);
+        const Vec3 direction =
+            NormalizeOr(ProjectOnPlane(patch.direction, Vec3::Up()), Vec3::Forward());
+        const Vec3 right = NormalizeOr(Cross(Vec3::Up(), direction), Vec3::Right());
+        const float beam = std::max(preset_.hullDimensions.beam, 0.1f);
+        const bool runningSurface = patch.kind == BoatWaterEffectKind::RunningSurface;
+        const bool chine = patch.kind == BoatWaterEffectKind::Chine;
+        const bool wakeArm = patch.kind == BoatWaterEffectKind::WakeArm;
+        const bool sternWave = patch.kind == BoatWaterEffectKind::SternWave;
+        const bool propeller = patch.kind == BoatWaterEffectKind::Propeller;
+        const bool hardWhitewater =
+            patch.kind == BoatWaterEffectKind::Bow ||
+            patch.kind == BoatWaterEffectKind::Entry ||
+            chine;
+        if (runningSurface || wakeArm || sternWave || propeller) {
+            return;
+        }
+
+        float halfLength = std::max(patch.radius * std::max(patch.stretch, 0.35f), 0.04f);
+        float halfWidth = std::max(patch.radius * 0.72f, 0.035f);
+        if (runningSurface) {
+            halfLength *= 0.92f;
+            halfWidth = Clamp(
+                std::max(halfWidth * 2.15f, beam * (0.48f + alpha * 0.48f)),
+                0.54f,
+                beam * 1.45f);
+
+            addWaterFoamSplat(
+                patch.position,
+                direction,
+                right,
+                halfLength * 1.18f,
+                halfWidth * 1.28f,
+                foamMist,
+                alpha * 0.055f,
+                patch.position.x * 0.17f + patch.position.z * 0.29f + patch.age * 1.3f);
+        } else if (chine) {
+            halfLength *= 1.12f;
+            halfWidth = Clamp(std::max(halfWidth * 0.72f, beam * 0.10f), 0.16f, beam * 0.38f);
+        } else if (wakeArm) {
+            halfLength *= 1.64f;
+            halfWidth = Clamp(std::max(halfWidth * 1.05f, beam * 0.15f), 0.20f, beam * 0.48f);
+        } else if (sternWave) {
+            halfLength = Clamp(std::max(halfLength * 0.55f, beam * 0.46f), 0.55f, beam * 1.45f);
+            halfWidth = Clamp(std::max(halfWidth * 0.42f, 0.08f), 0.08f, beam * 0.26f);
+        } else if (propeller) {
+            halfLength *= 1.18f;
+            halfWidth = Clamp(std::max(halfWidth * 2.15f, beam * 0.24f), 0.30f, beam * 0.78f);
+        }
+
+        addWaterFoamSplat(
+            patch.position,
+            direction,
+            right,
+            halfLength,
+            halfWidth,
+            hardWhitewater ? foamWhite : foamMist,
+            alpha * (runningSurface ? 0.24f : wakeArm ? 0.42f : sternWave ? 0.20f : propeller ? 0.24f : 0.58f),
+            patch.position.x * 0.37f + patch.position.z * 0.61f + patch.age * 2.1f);
+
+        if (runningSurface && alpha > 0.12f) {
+            addWaterFoamSplat(
+                patch.position,
+                direction,
+                right,
+                halfLength * 0.82f,
+                halfWidth * 0.58f,
+                foamWhite,
+                std::min(alpha * 0.12f, 0.22f),
+                patch.position.x * 0.53f + patch.position.z * 0.21f + 17.0f);
+        } else if (chine && alpha > 0.10f) {
+            addWaterFoamSplat(
+                patch.position + right * (halfWidth * 0.24f),
+                direction,
+                right,
+                halfLength * 0.72f,
+                halfWidth * 0.42f,
+                foamWhite,
+                std::min(alpha * 0.34f, 0.46f),
+                patch.position.x * 0.67f + patch.position.z * 0.18f + 73.0f);
+        } else if (wakeArm && alpha > 0.08f) {
+            addWaterFoamSplat(
+                patch.position,
+                direction,
+                right,
+                halfLength * 0.92f,
+                halfWidth * 1.55f,
+                Vec3(0.74f, 0.91f, 0.95f),
+                alpha * 0.14f,
+                patch.position.x * 0.11f + patch.position.z * 0.71f + 47.0f);
+        } else if (sternWave && alpha > 0.06f) {
+            addWaterFoamSplat(
+                patch.position,
+                direction,
+                right,
+                halfLength * 1.18f,
+                halfWidth * 1.9f,
+                Vec3(0.70f, 0.88f, 0.93f),
+                alpha * 0.075f,
+                patch.position.x * 0.09f + patch.position.z * 0.42f + 89.0f);
+        }
+    };
+
+    const auto addFoamSplatCommandVisual = [&](const BoatWaterFoamSplat& splat) {
+        const float alpha = Saturate(splat.intensity);
+        if (alpha <= 0.025f) {
+            return;
+        }
+
+        const Vec3 direction =
+            NormalizeOr(ProjectOnPlane(splat.direction, Vec3::Up()), Vec3::Forward());
+        const Vec3 right = NormalizeOr(Cross(Vec3::Up(), direction), Vec3::Right());
+        const bool runningSurface = splat.kind == BoatWaterEffectKind::RunningSurface;
+        const bool chine = splat.kind == BoatWaterEffectKind::Chine;
+        const bool wakeArm = splat.kind == BoatWaterEffectKind::WakeArm;
+        const bool sternWave = splat.kind == BoatWaterEffectKind::SternWave;
+        const bool propeller = splat.kind == BoatWaterEffectKind::Propeller;
+        if (runningSurface || wakeArm || sternWave || propeller || splat.kind == BoatWaterEffectKind::WakeRipple) {
+            return;
+        }
+        const Vec3 color = runningSurface || propeller ? Vec3(0.86f, 0.97f, 0.99f) : Vec3(0.98f, 1.0f, 1.0f);
+        const float beam = std::max(preset_.hullDimensions.beam, 0.1f);
+        const float halfWidth = runningSurface
+            ? Clamp(splat.radius * 2.20f, 0.56f, beam * 1.36f)
+            : chine
+                ? Clamp(splat.radius * 0.72f, 0.14f, beam * 0.34f)
+            : wakeArm
+                ? Clamp(splat.radius * 1.10f, 0.18f, beam * 0.48f)
+            : sternWave
+                ? Clamp(splat.radius * 0.40f, 0.08f, beam * 0.28f)
+            : propeller
+                ? Clamp(splat.radius * 1.95f, 0.28f, beam * 0.76f)
+            : std::max(splat.radius * 0.72f, 0.04f);
+        const float halfLength = std::max(splat.radius * std::max(splat.stretch, 0.35f), 0.06f);
+
+        addWaterFoamSplat(
+            splat.position,
+            direction,
+            right,
+            halfLength,
+            halfWidth,
+            wakeArm || sternWave ? Vec3(0.76f, 0.92f, 0.96f) : color,
+            runningSurface ? alpha * 0.068f : wakeArm ? alpha * 0.12f : sternWave ? alpha * 0.06f : propeller ? alpha * 0.11f : alpha * 0.26f,
+            splat.position.x * 0.43f + splat.position.z * 0.39f + static_cast<float>(splat.kind) * 17.0f);
+    };
+
+    const auto addRipplePatchVisual = [&](const BoatRipplePatch& ripple) {
+        const float life = Saturate(1.0f - ripple.age / std::max(ripple.lifetime, 0.01f));
+        const float alpha = Saturate(ripple.intensity) * life * 0.085f;
+        if (alpha <= 0.018f) {
+            return;
+        }
+
+        addWaterFoamSplat(
+            ripple.position,
+            ripple.direction,
+            NormalizeOr(Cross(Vec3::Up(), ripple.direction), Vec3::Right()),
+            std::max(ripple.radius * 1.4f, 0.10f),
+            std::max(ripple.radius * 0.18f, 0.035f),
+            Vec3(0.64f, 0.84f, 0.90f),
+            alpha,
+            ripple.position.x * 0.23f + ripple.position.z * 0.47f + ripple.rotationRadians);
+    };
+
+    const bool attachedWakeContact = liveHullAftContact01_ > 0.12f;
+    const auto isAttachedSurfaceEffect = [](BoatWaterEffectKind kind) {
+        return kind == BoatWaterEffectKind::RunningSurface ||
+            kind == BoatWaterEffectKind::Chine ||
+            kind == BoatWaterEffectKind::WakeArm ||
+            kind == BoatWaterEffectKind::SternWave ||
+            kind == BoatWaterEffectKind::WakeRipple ||
+            kind == BoatWaterEffectKind::Propeller ||
+            kind == BoatWaterEffectKind::Wash;
+    };
+
+    for (const BoatFoamPatch& patch : waterVfx_.GetFoamPatches()) {
+        if (!attachedWakeContact && isAttachedSurfaceEffect(patch.kind)) {
+            continue;
+        }
+        addFoamPatchVisual(patch);
+    }
+    for (const BoatWaterFoamSplat& splat : waterVfx_.GetFoamSplats()) {
+        if (!attachedWakeContact && isAttachedSurfaceEffect(splat.kind)) {
+            continue;
+        }
+        addFoamSplatCommandVisual(splat);
+    }
+    for (const BoatRipplePatch& ripple : waterVfx_.GetRipplePatches()) {
+        if (!attachedWakeContact && isAttachedSurfaceEffect(ripple.kind)) {
+            continue;
+        }
+        addRipplePatchVisual(ripple);
+    }
+
     for (const BoatSprayParticle& particle : waterVfx_.GetSprayParticles()) {
         if (sprayVertices_.size() + 6u > kMaxSprayVertices ||
             particle.lifetime <= 0.0f ||
@@ -4362,33 +6894,30 @@ void CustomOceanApp::BuildSprayVertices() {
         const Vec3 color(1.0f, 1.0f, 1.0f);
         const Vec3 normal = toCamera;
 
-        const Vec3 p0 = tail - right;
-        const Vec3 p1 = tail + right;
-        const Vec3 p2 = head + right;
-        const Vec3 p3 = head - right;
-
-        const auto push = [&](const Vec3& p, float u, float v) {
-            sprayVertices_.push_back(Vertex{
-                p.x,
-                p.y,
-                p.z,
-                normal.x,
-                normal.y,
-                normal.z,
-                color.x,
-                color.y,
-                color.z,
-                alpha,
-                u,
-                v});
-        };
-
-        push(p0, 0.0f, 1.0f);
-        push(p1, 1.0f, 1.0f);
-        push(p2, 1.0f, 0.0f);
-        push(p0, 0.0f, 1.0f);
-        push(p2, 1.0f, 0.0f);
-        push(p3, 0.0f, 0.0f);
+        pushTriangle(
+            tail - right,
+            tail + right,
+            head + right,
+            normal,
+            color,
+            alpha,
+            alpha,
+            alpha,
+            Vec3(0.0f, 1.0f, 0.0f),
+            Vec3(1.0f, 1.0f, 0.0f),
+            Vec3(1.0f, 0.0f, 0.0f));
+        pushTriangle(
+            tail - right,
+            head + right,
+            head - right,
+            normal,
+            color,
+            alpha,
+            alpha,
+            alpha,
+            Vec3(0.0f, 1.0f, 0.0f),
+            Vec3(1.0f, 0.0f, 0.0f),
+            Vec3(0.0f, 0.0f, 0.0f));
     }
 }
 
@@ -4452,6 +6981,12 @@ void CustomOceanApp::DrawMangroves(bool colorPass) {
         mangroveCanopyInstanceBuffer_.Get(),
         mangroveCanopyIndices_.size(),
         mangroveCanopyInstances_.size());
+    drawLayer(
+        palmVertexBuffer_.Get(),
+        palmIndexBuffer_.Get(),
+        palmInstanceBuffer_.Get(),
+        palmIndices_.size(),
+        palmInstances_.size());
 }
 
 void CustomOceanApp::Render() {
@@ -4547,19 +7082,18 @@ void CustomOceanApp::Render() {
         constantsBuffer_.Get(),
         oceanConstantsBuffer_.Get(),
     };
-    const bool renderRouteMap = routeMapEnabled_ && routeMapSrv_;
+    const bool renderKeyWestAppearance =
+        ocean_.GetProfile().appearance.appearance == CustomOceanAppearance::KeyWestSandFlats;
     const bool renderSeabed =
-        ocean_.GetProfile().appearance.appearance == CustomOceanAppearance::KeyWestSandFlats ||
-        renderRouteMap;
+        renderKeyWestAppearance;
     const bool renderTerrain =
         terrainVertexBuffer_ &&
         terrainIndexBuffer_ &&
         !terrainIndices_.empty();
     const bool renderMangroves =
-        mangroveRootInstanceBuffer_ &&
-        mangroveCanopyInstanceBuffer_ &&
-        !mangroveRootInstances_.empty() &&
-        !mangroveCanopyInstances_.empty();
+        (mangroveRootInstanceBuffer_ && !mangroveRootInstances_.empty()) ||
+        (mangroveCanopyInstanceBuffer_ && !mangroveCanopyInstances_.empty()) ||
+        (palmInstanceBuffer_ && !palmInstances_.empty());
     context_->IASetVertexBuffers(0, 1, oceanVertexBuffer_.GetAddressOf(), &stride, &offset);
     context_->IASetIndexBuffer(oceanIndexBuffer_.Get(), DXGI_FORMAT_R32_UINT, 0);
     context_->VSSetShaderResources(5, 1, routeMapSrv_.GetAddressOf());
@@ -4604,8 +7138,9 @@ void CustomOceanApp::Render() {
     if (renderTerrain) {
         context_->VSSetShader(terrainVertexShader_.Get(), nullptr, 0);
         context_->PSSetShader(terrainPixelShader_.Get(), nullptr, 0);
-        context_->VSSetConstantBuffers(0, 1, constantsBuffer_.GetAddressOf());
-        context_->PSSetConstantBuffers(0, 1, constantsBuffer_.GetAddressOf());
+        context_->VSSetConstantBuffers(0, 2, oceanConstantBuffers);
+        context_->PSSetConstantBuffers(0, 2, oceanConstantBuffers);
+        context_->PSSetShaderResources(6, 1, sandDetailSrv_.GetAddressOf());
         context_->IASetVertexBuffers(0, 1, terrainVertexBuffer_.GetAddressOf(), &stride, &offset);
         context_->IASetIndexBuffer(terrainIndexBuffer_.Get(), DXGI_FORMAT_R32_UINT, 0);
         context_->DrawIndexed(static_cast<UINT>(terrainIndices_.size()), 0, 0);
@@ -4616,9 +7151,9 @@ void CustomOceanApp::Render() {
     context_->IASetInputLayout(inputLayout_.Get());
 
     if (!boatVertices_.empty()) {
-        ID3D11ShaderResourceView* nullSrvs[] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-        context_->VSSetShaderResources(0, 6, nullSrvs);
-        context_->PSSetShaderResources(0, 6, nullSrvs);
+        ID3D11ShaderResourceView* nullSrvs[] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        context_->VSSetShaderResources(0, 7, nullSrvs);
+        context_->PSSetShaderResources(0, 7, nullSrvs);
         context_->PSSetShaderResources(3, 1, boatTextureSrv_.GetAddressOf());
         context_->PSSetSamplers(1, 1, oceanSampler_.GetAddressOf());
         context_->VSSetShader(boatVertexShader_.Get(), nullptr, 0);
@@ -4637,6 +7172,19 @@ void CustomOceanApp::Render() {
         context_->PSSetShaderResources(3, 1, nullBoatSrv);
     }
 
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    if (hdrSampleCount_ > 1) {
+        context_->ResolveSubresource(
+            hdrResolvedTexture_.Get(),
+            0,
+            hdrSceneTexture_.Get(),
+            0,
+            DXGI_FORMAT_R16G16B16A16_FLOAT);
+    } else {
+        context_->CopyResource(hdrResolvedTexture_.Get(), hdrSceneTexture_.Get());
+    }
+    context_->OMSetRenderTargets(1, hdrSceneRtv_.GetAddressOf(), depthView_.Get());
+
     context_->OMSetDepthStencilState(transparentDepthState_.Get(), 0);
     context_->OMSetBlendState(alphaBlendState_.Get(), blendFactor, 0xffffffffu);
     context_->IASetVertexBuffers(0, 1, oceanVertexBuffer_.GetAddressOf(), &stride, &offset);
@@ -4650,18 +7198,29 @@ void CustomOceanApp::Render() {
     ID3D11ShaderResourceView* oceanSrvs[] = {
         wakeSrv_.Get(),
         oceanNormalSrv_.Get(),
-        nullptr,
+        hdrSceneSrv_.Get(),
         nullptr,
         opaqueDepthSrv_.Get(),
         routeMapSrv_.Get(),
+        nullptr,
     };
-    context_->PSSetShaderResources(0, 6, oceanSrvs);
+    context_->PSSetShaderResources(0, 7, oceanSrvs);
     context_->VSSetSamplers(0, 1, wakeSampler_.GetAddressOf());
     context_->VSSetSamplers(2, 1, routeSampler_.GetAddressOf());
     context_->PSSetSamplers(0, 1, wakeSampler_.GetAddressOf());
     context_->PSSetSamplers(1, 1, oceanSampler_.GetAddressOf());
     context_->PSSetSamplers(2, 1, routeSampler_.GetAddressOf());
     context_->DrawIndexed(static_cast<UINT>(oceanIndices_.size()), 0, 0);
+
+    if (surfDomainVertexBuffer_ && surfDomainIndexBuffer_ && !surfDomainIndices_.empty()) {
+        // FEATURE: Coastline/StationarySurfDomain
+        // Draw after the boat-centered ocean grid so surf phase and geometry are
+        // anchored to the route SDF instead of inheriting camera/boat velocity.
+        context_->IASetVertexBuffers(0, 1, surfDomainVertexBuffer_.GetAddressOf(), &stride, &offset);
+        context_->IASetIndexBuffer(surfDomainIndexBuffer_.Get(), DXGI_FORMAT_R32_UINT, 0);
+        context_->VSSetShader(surfDomainVertexShader_.Get(), nullptr, 0);
+        context_->DrawIndexed(static_cast<UINT>(surfDomainIndices_.size()), 0, 0);
+    }
 
     if (!sprayVertices_.empty()) {
         context_->OMSetBlendState(alphaBlendState_.Get(), blendFactor, 0xffffffffu);
@@ -4676,9 +7235,9 @@ void CustomOceanApp::Render() {
     context_->OMSetDepthStencilState(depthState_.Get(), 0);
     context_->OMSetBlendState(opaqueBlendState_.Get(), blendFactor, 0xffffffffu);
 
-    ID3D11ShaderResourceView* clearOceanSrvs[] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    context_->VSSetShaderResources(0, 6, clearOceanSrvs);
-    context_->PSSetShaderResources(0, 6, clearOceanSrvs);
+    ID3D11ShaderResourceView* clearOceanSrvs[] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    context_->VSSetShaderResources(0, 7, clearOceanSrvs);
+    context_->PSSetShaderResources(0, 7, clearOceanSrvs);
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     if (hdrSampleCount_ > 1) {
         context_->ResolveSubresource(
@@ -4806,9 +7365,15 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
     const float pitchDegrees = Degrees(std::asin(Clamp(bodyForward.y, -1.0f, 1.0f)));
     const float pitchRateDegrees =
         Degrees(body.orientation.Conjugate().Rotate(body.angularVelocity).x);
+    const float weight = std::max(body.mass * 9.80665f, 1.0f);
+    const float bowImpactToWeight = Length(hydro.bowImpactForce) / weight;
+    const float waveSlopeToWeight = Length(hydro.waveSlopeResistanceForce) / weight;
     const CustomOceanStats stats = ocean_.GetStats();
+    const BoatWaterVfxStats& vfxStats = waterVfx_.GetStats();
     const char* presetName =
-        currentPreset_ == CustomOceanPreset::Calm
+        currentPreset_ == CustomOceanPreset::Still
+            ? "Still"
+            : currentPreset_ == CustomOceanPreset::Calm
             ? "Calm"
             : currentPreset_ == CustomOceanPreset::Rough
                 ? "Rough"
@@ -4816,7 +7381,9 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
     const char* cameraName =
         cameraMode_ == CameraMode::WakeInspect
             ? " WAKECAM"
-            : cameraMode_ == CameraMode::SideInspect ? " SIDECAM" : "";
+            : cameraMode_ == CameraMode::SideInspect
+                ? " SIDECAM"
+                : cameraMode_ == CameraMode::CoastInspect ? " COASTCAM" : "";
     const char* calibrationName = staticWaterlineCalibration_ ? " CAL" : "";
     const CustomOceanProfile& profile = ocean_.GetProfile();
     const float windSpeed = std::max(profile.windSpeed, 0.0f);
@@ -4824,11 +7391,13 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
         profile.appearance.appearance == CustomOceanAppearance::KeyWestSandFlats
             ? " KeyWest"
             : " OpenOcean";
-    char title[768]{};
+    const char* coastlineDebugName = coastlineDebugView_ ? " CDBG8" : "";
+    char title[1024]{};
     std::snprintf(
         title,
         sizeof(title),
-        "ColaCowboy2 Custom Ocean %s%s%s%s | %.0f FPS | %.1f kt / %.1f mph | %.1f m/s | pitch %.1f deg %.1f deg/s | wind %s %.0f m/s swell %.1f m air %.1f aero %.0f N | wet %.2f prop %.2f | foam %.2f flat %.2f disp %.2f | splats %u drop %u",
+        "ColaCowboy2 Custom Ocean %s %s%s%s%s | %.0f FPS | %.1f kt / %.1f mph | %.1f m/s | pitch %.1f deg %.1f deg/s | wind %s %.0f m/s sea %.1f m swell %.1f m air %.1f aero %.0f N | bow %.2fW e%.2f climb %.2f slope %.2fW | hull %.2f a/m/f %.2f/%.2f/%.2f wet %.2f prop %.2f | foam %.2f flat %.2f disp %.2f | splats %u drop %u surf %zu/%zu | P%zu B %.2f/%.2f C%zu E%zu c%.2f%s%s",
+        kCoastLookDevTag,
         presetName,
         appearanceName,
         calibrationName,
@@ -4841,16 +7410,37 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
         pitchRateDegrees,
         WindModeName(),
         windSpeed,
+        profile.significantWaveHeight,
         profile.swellHeight,
         hydro.airRelativeSpeed,
         Length(hydro.aerodynamicForce),
+        bowImpactToWeight,
+        hydro.bowImpactEngagement,
+        hydro.waveClimbSlope,
+        waveSlopeToWeight,
+        liveHullContact01_,
+        liveHullAftContact01_,
+        liveHullMidContact01_,
+        liveHullForeContact01_,
         hydro.submergedArea,
         hydro.propellerSubmersion,
         stats.maxWakeFoam,
         stats.maxWakeFlatten,
         stats.maxWakeDisplacement,
         stats.wakeSplatCount,
-        stats.droppedWakeSplatCount);
+        stats.droppedWakeSplatCount,
+        surfDomainVertices_.size(),
+        surfDomainIndices_.size(),
+        palmInstances_.size(),
+        vfxStats.portImpactBurstEnergy,
+        vfxStats.starboardImpactBurstEnergy,
+        vfxStats.activeChineSprayParticleCount,
+        vfxStats.activeEntrySprayParticleCount,
+        vfxStats.impactContact01,
+        coastlineDebugName,
+        vfxStats.forcedImpactBurstActive
+            ? (squallDebugView_ ? " F11 SURF9" : " F11")
+            : (squallDebugView_ ? " SURF9" : ""));
     SetWindowTextA(hwnd_, title);
 }
 
@@ -4907,8 +7497,10 @@ LRESULT CustomOceanApp::WndProc(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
 
     case WM_KEYDOWN:
-    case WM_KEYUP: {
-        const bool pressed = message == WM_KEYDOWN;
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP: {
+        const bool pressed = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         switch (wparam) {
         case 'W': keyForward_ = pressed; return 0;
         case 'S': keyReverse_ = pressed; return 0;
@@ -4926,7 +7518,11 @@ LRESULT CustomOceanApp::WndProc(UINT message, WPARAM wparam, LPARAM lparam) {
                 cameraMode_ =
                     cameraMode_ == CameraMode::SideInspect
                         ? CameraMode::WakeInspect
-                        : cameraMode_ == CameraMode::WakeInspect ? CameraMode::Chase : CameraMode::SideInspect;
+                        : cameraMode_ == CameraMode::WakeInspect
+                            ? CameraMode::Chase
+                            : cameraMode_ == CameraMode::Chase
+                                ? CameraMode::CoastInspect
+                                : CameraMode::SideInspect;
             }
             return 0;
         case 'R':
@@ -4954,10 +7550,25 @@ LRESULT CustomOceanApp::WndProc(UINT message, WPARAM wparam, LPARAM lparam) {
                 ApplyPreset(CustomOceanPreset::DeepOcean);
             }
             return 0;
+        case '5':
+            if (pressed) {
+                ApplyPreset(CustomOceanPreset::Still);
+            }
+            return 0;
         case '7':
             if (pressed) {
                 windMode_ = (windMode_ + 1) % 5;
                 ApplyPreset(currentPreset_);
+            }
+            return 0;
+        case '8':
+            if (pressed && ((lparam & (1u << 30)) == 0)) {
+                coastlineDebugView_ = !coastlineDebugView_;
+            }
+            return 0;
+        case '9':
+            if (pressed && ((lparam & (1u << 30)) == 0)) {
+                squallDebugView_ = !squallDebugView_;
             }
             return 0;
         case VK_F5:
@@ -4965,6 +7576,13 @@ LRESULT CustomOceanApp::WndProc(UINT message, WPARAM wparam, LPARAM lparam) {
                 staticWaterlineCalibration_ = !staticWaterlineCalibration_;
                 ApplyPreset(currentPreset_);
                 ResetBoat();
+            }
+            return 0;
+        case VK_F10:
+            return 0;
+        case VK_F11:
+            if (pressed && ((lparam & (1u << 30)) == 0)) {
+                waterVfx_.TriggerDebugImpactBurst(0.95f, 0.35f);
             }
             return 0;
         case VK_ESCAPE:

@@ -210,7 +210,7 @@ float AnisotropicGlintBlendForWaterSample(
 
     const float slope = Saturate(1.0f - normal.y);
     const float fresnel = std::pow(1.0f - Saturate(Dot(normal, view)), 5.0f);
-    const float broadSpecular = std::pow(Saturate(Dot(normal, halfVector)), 28.0f);
+    const float broadSpecular = std::pow(Saturate(Dot(normal, halfVector)), 20.0f);
     const float elongation =
         0.30f + 0.70f * SmoothStep(0.30f, 0.96f, std::abs(Dot(halfTangent, crossWind)));
     const float streakSupport = WindStreakBlendForWaterSample(sample, world, time);
@@ -219,14 +219,14 @@ float AnisotropicGlintBlendForWaterSample(
             std::floor(Dot(world, windDirection) * 0.32f) * 23.11f +
             std::floor(Dot(world, crossWind) * 0.55f) * 5.73f +
             std::floor(time * 9.0f) * 0.61f);
-    const float rowMask = SmoothStep(0.32f, 0.92f, streakSupport * 0.72f + brokenRows * 0.22f + slope * 0.26f);
-    const float grazingSheen = SmoothStep(0.035f, 0.34f, fresnel + slope * 0.72f) * 0.12f;
+    const float rowMask = SmoothStep(0.22f, 0.82f, streakSupport * 0.72f + brokenRows * 0.22f + slope * 0.26f);
+    const float grazingSheen = SmoothStep(0.035f, 0.34f, fresnel + slope * 0.72f) * 0.18f;
     return Saturate(
-        (broadSpecular * 0.85f + grazingSheen) *
+        (broadSpecular * 1.05f + grazingSheen) *
         windBlend *
         elongation *
         rowMask *
-        (0.50f + fresnel * 0.80f));
+        (0.60f + fresnel * 1.00f));
 }
 
 float SunGlitterBlendForWaterSample(

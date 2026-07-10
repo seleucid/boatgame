@@ -222,14 +222,19 @@ hull lateral drag or chine/strake grip in rough water.
 
 ## Bow And Wave-Face Maneuvering
 
-`bowImpactScale`, `bowImpactVerticalScale`, `bowImpactStartSlope`, `bowImpactFullSlope`,
+`bowImpactScale`, `bowImpactVerticalScale`, `bowImpactProbeHeight`,
+`bowImpactStartDepth`, `bowImpactFullDepth`, `bowImpactStartSlope`, `bowImpactFullSlope`,
 `bowImpactStartFroude`, `bowImpactFullFroude`, and `bowImpactMaxToWeight` add a localized forebody
-reaction when the boat drives into a steep rising face before the bow is deeply buried. It uses the
-water-footprint plane fit and applies aft impact plus a smaller upward load at the bow, so it costs
-speed and creates a bow-up moment without directly changing pitch. Raise it if head seas feel too
-smooth and the bow does not check against steep fronts. Lower it if every wave face feels like a hard
-wall. Watch `bowImpactEngagement` and `bowImpactForce` beside wave-slope drag, bow flare, and
-slamming telemetry.
+reaction when the boat drives into a steep rising face before the bow is deeply buried. It uses a
+lower forebody probe and the local bow water normal, blended with the broader footprint slope, then
+applies aft impact plus a smaller upward load at the bow. The distinction matters for long hulls:
+the whole-waterline footprint can average a crest/trough pair into a small slope while the stem is
+still hitting a steep local face. Raise these terms if head seas feel too smooth and the bow does not
+check against steep fronts. Lower them if every wave face feels like a hard wall. Watch
+`bowImpactEngagement` and `bowImpactForce` beside wave-slope drag, bow flare, and slamming telemetry.
+For very fast offshore hulls, avoid tiny constant caps here: dynamic pressure grows with speed
+squared, so a small fraction-of-weight cap can make 100 mph water feel artificially soft even when
+the impact model is computing a much larger pressure.
 
 `followingSeaSurfScale` adds the opposite side of that encounter: when the footprint slopes downhill
 along the boat's through-water path, the wave face can carry the hull forward. `followingSeaYawScale`
@@ -347,6 +352,13 @@ reported as `planingVentilation`. It reduces only the added Savitsky correction 
 submerged geometry supports. `planingVentilationDragScale` adds a small disturbed-flow drag term
 while the contact is recovering. This makes re-entry and porpoising feel less binary without forcing
 a flat-water retune.
+
+`airedOutStartFroude`, `airedOutFullFroude`, `airedOutLiftToWeight`,
+`airedOutCenterOfPressureFromTransom`, and `airedOutPlaningAreaCleanRatio` add the high-speed
+offshore running state where only a small aft pad/strake contact is carrying the hull. This is not a
+pitch controller. It raises the dynamic lift target and moves the pressure center aft as Froude
+number climbs, so the stern unloads and the hull can run near level with a dry transom. Tune it
+against high-speed wetted-area ratio, trim, planing ventilation, and propeller submersion together.
 
 The controller estimates speed and trim from the averaged water velocity and water normal under the
 wetted planing bottom, then pairs the applied added lift with trim-induced drag at the same pressure center.
@@ -556,6 +568,9 @@ Tune in this order:
   of flickering frame to frame.
 - `propellerVentilationTrimScale` and `propellerVentilationSteeringScale`: add extra blowout risk
   from high drive-up trim and hard steering near the surface.
+- `surfacePiercingPropStartFroude`, `surfacePiercingPropFullFroude`, and
+  `surfacePiercingPropMaxSubmersion`: cap effective prop wetness for fast aired-out hulls. Use this
+  only for surface-piercing drive setups; leave it disabled for ordinary submerged props.
 - `propellerCavitationLoadThreshold`, `propellerCavitationThrottleThreshold`,
   `propellerCavitationAttackRate`, `propellerCavitationRecoveryRate`, and
   `propellerCavitationMaxThrustLoss`: model thrust breakaway from heavy prop loading at low advance

@@ -3,6 +3,12 @@
 This repository currently contains a standalone C++20 hydrodynamics module for a custom engine.
 On Windows it also builds a minimal playable prototype window for direct driving tests.
 
+The custom-ocean sample includes a shared render/physics near-shore model based
+on finite-depth dispersion, shoaling, refraction, depth-limited breaking,
+whitewater dissipation, setup, and empirical run-up. See
+[`docs/NearShoreWaves.md`](docs/NearShoreWaves.md) for the equations, primary
+sources, tuning order, and known limits.
+
 The first controller is intentionally CPU-side and engine-agnostic. It assumes SI units, Y-up
 coordinates, local `+Z` forward, local `+X` starboard/right, and water queried through
 `IWaterSurface`. `FlatWaterSurface` gives the requested v1 water plane at `Y = 0`.

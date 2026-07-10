@@ -159,12 +159,18 @@ struct BoatWaterVfxStats {
     std::size_t emittedFoamSplats = 0;
     std::size_t emittedDisturbances = 0;
     std::size_t emittedEvents = 0;
+    std::size_t activeChineSprayParticleCount = 0;
+    std::size_t activeEntrySprayParticleCount = 0;
     std::size_t droppedFoamPatches = 0;
     std::size_t droppedSprayParticles = 0;
     std::size_t droppedRipplePatches = 0;
     std::size_t droppedFrameCommands = 0;
     float budgetPressure = 0.0f;
     float distanceToCamera = 0.0f;
+    float portImpactBurstEnergy = 0.0f;
+    float starboardImpactBurstEnergy = 0.0f;
+    float impactContact01 = 0.0f;
+    bool forcedImpactBurstActive = false;
 };
 
 struct BoatWaterVfxInput {
@@ -202,6 +208,7 @@ public:
     const BoatWaterVfxStats& GetStats() const { return stats_; }
 
     void EmitExternalSpray(const BoatSprayParticle& particle);
+    void TriggerDebugImpactBurst(float intensity = 1.0f, float durationSeconds = 0.35f);
 
 private:
     static constexpr std::size_t kProbeCount = 6;
@@ -222,6 +229,7 @@ private:
     void AddEvent(const BoatWaterEffectEvent& event);
 
     void EmitRunningSurface(const BoatWaterVfxInput& input, BoatWaterVfxLod lod);
+    void EmitImpactBurst(const BoatWaterVfxInput& input, BoatWaterVfxLod lod);
     void EmitBowImpact(const BoatWaterVfxInput& input, BoatWaterVfxLod lod);
     void EmitPropWash(const BoatWaterVfxInput& input, BoatWaterVfxLod lod);
     void EmitEntryExitEvents(const BoatWaterVfxInput& input, BoatWaterVfxLod lod);
@@ -242,6 +250,13 @@ private:
     std::array<std::uint8_t, kProbeCount> previousProbeValid_{};
     Vec3 lastFallbackRippleStern_ = Vec3::Zero();
     bool hasLastFallbackRippleStern_ = false;
+    float previousSlammingMagnitude_ = 0.0f;
+    float previousSlammingWetnessRate_ = 0.0f;
+    float smoothedImpactContact01_ = 0.36f;
+    float portImpactBurstEnergy_ = 0.0f;
+    float starboardImpactBurstEnergy_ = 0.0f;
+    float forcedImpactBurstTimer_ = 0.0f;
+    float forcedImpactBurstIntensity_ = 0.0f;
     std::uint32_t rngState_ = 0xA511E9B3u;
 };
 

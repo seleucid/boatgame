@@ -29,13 +29,17 @@ struct SubmergedTriangle {
 struct PlaningAccumulator {
     float area = 0.0f;
     float projectedArea = 0.0f;
+    float aftArea = 0.0f;
+    float aftProjectedArea = 0.0f;
     float minLocalX = std::numeric_limits<float>::max();
     float maxLocalX = -std::numeric_limits<float>::max();
     float minLocalZ = std::numeric_limits<float>::max();
     float maxLocalZ = -std::numeric_limits<float>::max();
     Vec3 weightedLocalCentroid = Vec3::Zero();
+    Vec3 aftWeightedLocalCentroid = Vec3::Zero();
     Vec3 weightedWorldNormal = Vec3::Zero();
     Vec3 weightedWaterNormal = Vec3::Zero();
+    Vec3 aftWeightedWaterNormal = Vec3::Zero();
     Vec3 weightedWaterVelocity = Vec3::Zero();
     float weightedAeration = 0.0f;
     float existingDynamicLiftUp = 0.0f;
@@ -127,9 +131,10 @@ WaveFootprintEstimate EstimateWaveFootprint(
     const Vec3& horizontalForward,
     const Vec3& horizontalRight,
     float length,
-    float beam) {
+    float beam,
+    float minWavelengthMeters) {
     WaveFootprintEstimate estimate;
-    estimate.centerSample = water.Sample(origin);
+    estimate.centerSample = water.SampleFiltered(origin, minWavelengthMeters);
     estimate.centerSample.height = std::isfinite(estimate.centerSample.height)
         ? estimate.centerSample.height
         : 0.0f;
@@ -142,10 +147,11 @@ WaveFootprintEstimate EstimateWaveFootprint(
     float sumLateralOffsetSq = 0.0f;
 
     auto sampleAt = [&](float lateralOffset, float forwardOffset) {
-        WaterSample sample = water.Sample(
+        WaterSample sample = water.SampleFiltered(
             origin +
             horizontalRight * lateralOffset +
-            horizontalForward * forwardOffset);
+            horizontalForward * forwardOffset,
+            minWavelengthMeters);
         if (!std::isfinite(sample.height)) {
             sample.height = estimate.centerSample.height;
         }
@@ -694,7 +700,7 @@ void AddHydroControlSurfaceForces(
         }
 
         const Vec3 positionWorld = TransformPoint(body, surface.localPosition);
-        const WaterSample waterSample = water.Sample(positionWorld);
+        const WaterSample waterSample = water.SampleFiltered(positionWorld, params.physicsMinWavelength);
         const float localAeration = Saturate(waterSample.aeration);
         const float localWaterDensity = EffectiveWaterDensity(params, localAeration);
         const float depth = waterSample.height - positionWorld.y;
@@ -881,7 +887,7 @@ void AddTrimTabForces(
         }
 
         const Vec3 positionWorld = TransformPoint(body, tab.localPosition);
-        const WaterSample waterSample = water.Sample(positionWorld);
+        const WaterSample waterSample = water.SampleFiltered(positionWorld, params.physicsMinWavelength);
         const float localAeration = Saturate(waterSample.aeration);
         const float localWaterDensity = EffectiveWaterDensity(params, localAeration);
         const Vec3 waterNormal = NormalizeOr(waterSample.normal, Vec3::Up());
@@ -1053,7 +1059,8 @@ ForceTorque BoatHydroController::ComputeForces(
         horizontalForward,
         horizontalRight,
         probeLength,
-        probeBeam);
+        probeBeam,
+        params_.physicsMinWavelength);
     const WaterSample centerWaterSample = footprint.centerSample;
     lastDebug_.centerWaterHeight = centerWaterSample.height;
     lastDebug_.bowWaterHeight = footprint.bowHeight;
@@ -1311,13 +1318,39 @@ ForceTorque BoatHydroController::ComputeForces(
                     EstimateSlammingDeadriseFactor(params_, outwardNormal, waterNormal);
                 const float affectedWaterMass =
                     localWaterDensity * area * std::max(averageDepth, 0.03f);
-                const Vec3 slamming =
-                    waterNormal *
-                    (affectedWaterMass *
-                     entrySpeed /
-                     safeDt *
-                     params_.slammingStrength *
-                     slammingDeadriseFactor);
+                float slammingMagnitude =
+                    affectedWaterMass *
+                    entrySpeed /
+                    safeDt *
+                    params_.slammingStrength *
+                    slammingDeadriseFactor;
+
+                if (source.isPlaningSurface) {
+                    const float forwardEntrySpeed =
+                        std::max(Dot(relativeVelocity, horizontalForward), 0.0f);
+                    const float highSpeedSlamBlend =
+                        SmoothStep(18.0f, 36.0f, forwardEntrySpeed);
+                    const float bottomSupport =
+                        std::max(Dot(-outwardNormal, waterNormal), 0.0f);
+                    const float entryAngle =
+                        std::atan2(entrySpeed, std::max(forwardEntrySpeed, 0.5f));
+                    const float entryAngleBlend =
+                        SmoothStep(Radians(0.45f), Radians(3.5f), entryAngle);
+                    const float dynamicPressure =
+                        0.5f * localWaterDensity * forwardEntrySpeed * forwardEntrySpeed;
+                    const float hardWaterMagnitude =
+                        dynamicPressure *
+                        area *
+                        bottomSupport *
+                        highSpeedSlamBlend *
+                        entryAngleBlend *
+                        params_.slammingStrength *
+                        slammingDeadriseFactor *
+                        0.055f;
+                    slammingMagnitude = std::max(slammingMagnitude, hardWaterMagnitude);
+                }
+
+                const Vec3 slamming = waterNormal * slammingMagnitude;
                 if (slammingDeadriseFactor > 0.0f &&
                     slammingCandidateCount < slammingCandidates.size()) {
                     slammingCandidates[slammingCandidateCount++] =
@@ -1330,16 +1363,29 @@ ForceTorque BoatHydroController::ComputeForces(
                 const Vec3 localB = InverseTransformPoint(body, submerged[i].b);
                 const Vec3 localC = InverseTransformPoint(body, submerged[i].c);
                 const Vec3 localCentroid = (localA + localB + localC) / 3.0f;
+                const float bottomSupport = std::max(Dot(-outwardNormal, waterNormal), 0.0f);
+                const float aftContactBlend =
+                    1.0f -
+                    SmoothStep(
+                        -params_.waterlineLength * 0.44f,
+                        -params_.waterlineLength * 0.22f,
+                        localCentroid.z);
+                const float aftAreaWeight = area * Saturate(aftContactBlend);
+                const float aftProjectedAreaWeight = aftAreaWeight * bottomSupport;
 
                 planing.area += area;
-                planing.projectedArea += area * std::max(Dot(-outwardNormal, waterNormal), 0.0f);
+                planing.projectedArea += area * bottomSupport;
+                planing.aftArea += aftAreaWeight;
+                planing.aftProjectedArea += aftProjectedAreaWeight;
                 planing.minLocalX = std::min(planing.minLocalX, std::min(localA.x, std::min(localB.x, localC.x)));
                 planing.maxLocalX = std::max(planing.maxLocalX, std::max(localA.x, std::max(localB.x, localC.x)));
                 planing.minLocalZ = std::min(planing.minLocalZ, std::min(localA.z, std::min(localB.z, localC.z)));
                 planing.maxLocalZ = std::max(planing.maxLocalZ, std::max(localA.z, std::max(localB.z, localC.z)));
                 planing.weightedLocalCentroid += localCentroid * area;
+                planing.aftWeightedLocalCentroid += localCentroid * aftProjectedAreaWeight;
                 planing.weightedWorldNormal += outwardNormal * area;
                 planing.weightedWaterNormal += waterNormal * area;
+                planing.aftWeightedWaterNormal += waterNormal * aftProjectedAreaWeight;
                 planing.weightedWaterVelocity += waterSample.velocity * area;
                 planing.weightedAeration += Saturate(waterSample.aeration) * area;
             }
@@ -1442,7 +1488,7 @@ ForceTorque BoatHydroController::ComputeForces(
     const Vec3 groundHorizontalVelocity = ProjectOnPlane(body.linearVelocity, worldUp);
     Vec3 referenceWaterVelocity = centerWaterSample.velocity;
     if (lastDebug_.submergedArea > kTinyArea) {
-        referenceWaterVelocity = water.Sample(lastDebug_.submergedCentroidWorld).velocity;
+        referenceWaterVelocity = sampleHydroWater(lastDebug_.submergedCentroidWorld).velocity;
     }
     lastDebug_.waterReferenceVelocity = referenceWaterVelocity;
 
@@ -1539,6 +1585,61 @@ ForceTorque BoatHydroController::ComputeForces(
     bool planingLiftStateUpdated = false;
     bool planingCenterOfPressureStateUpdated = false;
 
+    if (params_.sternReentryPitchDampingScale > 0.0f &&
+        params_.sternReentryPitchDampingMaxToWeight > 0.0f &&
+        planing.aftProjectedArea > kTinyArea &&
+        planingForwardSpeed > 0.5f &&
+        params_.beam > 0.0f &&
+        params_.waterlineLength > 0.0f &&
+        params_.waterDensity > 0.0f) {
+        const Vec3 omegaLocal = body.orientation.Conjugate().Rotate(body.angularVelocity);
+        const float bowDownPitchRate = std::max(omegaLocal.x, 0.0f);
+        const float referencePlaningArea = std::max(params_.beam * params_.waterlineLength, 0.01f);
+        const float aftAreaRatio = Saturate(planing.aftProjectedArea / referencePlaningArea);
+        const float aftContactBlend = SmoothStep(
+            params_.sternReentryAftAreaFullRatio * 0.15f,
+            std::max(params_.sternReentryAftAreaFullRatio, 1.0e-4f),
+            aftAreaRatio);
+        const float speedBlend = SmoothStep(
+            params_.planingFullFroude,
+            std::max(params_.airedOutStartFroude, params_.planingFullFroude + 0.1f),
+            lastDebug_.planingLengthFroude);
+        const float pitchRateTipSpeed =
+            bowDownPitchRate * std::max(params_.waterlineLength * 0.5f, 0.1f);
+        const float pitchRateBlend = Saturate(
+            pitchRateTipSpeed / std::max(planingForwardSpeed, 1.0f));
+        const float reentryBlend = aftContactBlend * speedBlend * pitchRateBlend;
+        if (reentryBlend > 0.0f) {
+            const float dynamicPressure =
+                0.5f * planingWaterDensity * planingForwardSpeed * planingForwardSpeed;
+            float dampingMagnitude =
+                dynamicPressure *
+                planing.aftProjectedArea *
+                std::max(params_.sternReentryPitchDampingScale, 0.0f) *
+                reentryBlend;
+            if (body.mass > 0.0f) {
+                dampingMagnitude = std::min(
+                    dampingMagnitude,
+                    body.mass * params_.gravity * params_.sternReentryPitchDampingMaxToWeight);
+            }
+            const Vec3 aftLocal =
+                planing.aftWeightedLocalCentroid / std::max(planing.aftProjectedArea, kTinyArea);
+            const Vec3 aftWorld = TransformPoint(body, aftLocal);
+            const Vec3 dampingNormal =
+                NormalizeOr(planing.aftWeightedWaterNormal, Vec3::Up());
+            const Vec3 aftDampingForce = dampingNormal * (-dampingMagnitude);
+            AddCappedForceAtPoint(
+                total,
+                lastDebug_,
+                &HydroDebugState::sternReentryPitchDampingForce,
+                aftDampingForce,
+                aftWorld,
+                centerOfMassWorld,
+                params_.maxHydroForcePerStep);
+            total.AddForceAtPoint(-aftDampingForce, centerOfMassWorld, centerOfMassWorld);
+        }
+    }
+
     // Crossflow/lateral hull resistance. In a turn, a real hull does not slide
     // sideways freely: chines, keel, immersed sides, and bottom crossflow shed
     // energy and create speed loss. This term complements triangle pressure drag,
@@ -1586,7 +1687,7 @@ ForceTorque BoatHydroController::ComputeForces(
         params_.keelLateralLiftSlope > 0.0f &&
         params_.waterDensity > 0.0f) {
         const Vec3 keelWorld = TransformPoint(body, params_.keelLateralCenterLocalPosition);
-        const WaterSample keelWater = water.Sample(keelWorld);
+        const WaterSample keelWater = sampleHydroWater(keelWorld);
         const Vec3 keelWaterNormal = NormalizeOr(keelWater.normal, worldUp);
         const float submersionDepth = std::max(keelWater.height - keelWorld.y, 0.0f);
         const float keelSubmersion = Saturate(
@@ -1866,6 +1967,67 @@ ForceTorque BoatHydroController::ComputeForces(
             params_.maxHydroForcePerStep);
     }
 
+    if (params_.bowGroundEffectScale > 0.0f &&
+        params_.bowGroundEffectMaxToWeight > 0.0f &&
+        params_.airDensity > 0.0f &&
+        params_.beam > 0.0f &&
+        params_.waterlineLength > 0.0f &&
+        body.mass > 0.0f) {
+        const Vec3 bowLocal(
+            0.0f,
+            params_.bowGroundEffectProbeHeight,
+            params_.waterlineLength * 0.43f);
+        const Vec3 bowWorld = TransformPoint(body, bowLocal);
+        const WaterSample bowWater = sampleHydroWater(bowWorld);
+        const Vec3 bowWaterNormal = NormalizeOr(bowWater.normal, worldUp);
+        const float clearance = bowWorld.y - bowWater.height;
+        const float startClearance =
+            std::max(params_.bowGroundEffectStartClearance, params_.bowGroundEffectFullClearance + 0.01f);
+        const float clearanceBlend =
+            1.0f -
+            SmoothStep(
+                std::max(params_.bowGroundEffectFullClearance, 0.0f),
+                startClearance,
+                clearance);
+        if (clearance > -0.20f && clearanceBlend > 0.0f) {
+            const Vec3 bowRelativeToWater =
+                PointVelocity(body, bowWorld, centerOfMassWorld) - bowWater.velocity;
+            const float bowEntrySpeed = std::max(-Dot(bowRelativeToWater, bowWaterNormal), 0.0f);
+            const float entryBlend = SmoothStep(0.20f, 2.8f, bowEntrySpeed);
+            const float speedBlend = SmoothStep(
+                params_.planingFullFroude,
+                std::max(params_.airedOutStartFroude, params_.planingFullFroude + 0.1f),
+                lastDebug_.planingLengthFroude);
+            const Vec3 apparentBowAir =
+                PointVelocity(body, bowWorld, centerOfMassWorld) - bowWater.windVelocity;
+            const float bowAirSpeed =
+                Length(ProjectOnPlane(apparentBowAir, bowWaterNormal));
+            const float dynamicPressure =
+                0.5f * params_.airDensity * bowAirSpeed * bowAirSpeed;
+            const float cushionArea =
+                params_.beam * params_.waterlineLength * 0.32f;
+            float cushionMagnitude =
+                dynamicPressure *
+                cushionArea *
+                std::max(params_.bowGroundEffectScale, 0.0f) *
+                clearanceBlend *
+                entryBlend *
+                speedBlend;
+            cushionMagnitude = std::min(
+                cushionMagnitude,
+                body.mass * params_.gravity * params_.bowGroundEffectMaxToWeight);
+            const Vec3 cushion = bowWaterNormal * cushionMagnitude;
+            AddCappedForceAtPoint(
+                total,
+                lastDebug_,
+                &HydroDebugState::bowGroundEffectForce,
+                cushion,
+                bowWorld,
+                centerOfMassWorld,
+                params_.maxHydroForcePerStep);
+        }
+    }
+
     // Wave-making resistance is mostly a displacement and semi-displacement
     // effect: the hull spends energy building a bow/stern wave system. The
     // force is not a viscous boundary-layer term, so it is applied separately
@@ -1957,10 +2119,9 @@ ForceTorque BoatHydroController::ComputeForces(
     // Bow wave impact / green-water resistance. Wave-slope resistance above is
     // a smooth whole-hull energy loss. This term is localized at the forebody
     // and only appears when the boat is moving forward into a steep rising
-    // encounter slope and the bow probe is just starting to meet that water
-    // face. It adds aft impulse plus a smaller upward component at the bow,
-    // producing speed loss and a natural bow-up moment without directly setting
-    // pitch.
+    // local bow face and the bow probe is just starting to meet that water.
+    // It adds aft impulse plus a smaller upward component at the bow, producing
+    // speed loss and a natural bow-up moment without directly setting pitch.
     if (forwardSpeed > kTinySpeed &&
         horizontalThroughWaterSpeed > kTinySpeed &&
         body.mass > 0.0f &&
@@ -1968,15 +2129,7 @@ ForceTorque BoatHydroController::ComputeForces(
         params_.waterDensity > 0.0f &&
         params_.beam > 0.0f &&
         params_.waterlineLength > 0.0f &&
-        params_.bowImpactScale > 0.0f &&
-        lastDebug_.waveClimbSlope > params_.bowImpactStartSlope) {
-        const float fullSlope = std::max(
-            params_.bowImpactFullSlope,
-            params_.bowImpactStartSlope + 0.01f);
-        const float slopeBlend = SmoothStep(
-            params_.bowImpactStartSlope,
-            fullSlope,
-            lastDebug_.waveClimbSlope);
+        params_.bowImpactScale > 0.0f) {
         const float fullFroude = std::max(
             params_.bowImpactFullFroude,
             params_.bowImpactStartFroude + 0.01f);
@@ -1984,17 +2137,31 @@ ForceTorque BoatHydroController::ComputeForces(
             params_.bowImpactStartFroude,
             fullFroude,
             lastDebug_.lengthFroude);
-        if (slopeBlend > 0.0f && speedBlend > 0.0f) {
+        if (speedBlend > 0.0f) {
             const float halfLength = params_.waterlineLength * 0.5f;
-            const Vec3 bowLocal(0.0f, params_.bowFlareProbeHeight, halfLength * 0.96f);
+            const Vec3 bowLocal(0.0f, params_.bowImpactProbeHeight, halfLength * 0.96f);
             const Vec3 bowWorld = TransformPoint(body, bowLocal);
-            const WaterSample bowWater = water.Sample(bowWorld);
+            const WaterSample bowWater = sampleHydroWater(bowWorld);
             const float bowWaterDensity = EffectiveWaterDensity(params_, bowWater.aeration);
             const Vec3 waterNormal =
                 NormalizeOr(bowWater.normal, NormalizeOr(centerWaterSample.normal, worldUp));
+            const Vec3 pathDirection = relativeHorizontalVelocity / horizontalThroughWaterSpeed;
+            const float localBowClimbSlope = std::max(
+                -Dot(waterNormal, pathDirection) /
+                    std::max(Dot(waterNormal, worldUp), 0.10f),
+                0.0f);
+            const float impactSlope = std::max(lastDebug_.waveClimbSlope, localBowClimbSlope);
+            const float fullSlope = std::max(
+                params_.bowImpactFullSlope,
+                params_.bowImpactStartSlope + 0.01f);
+            const float slopeBlend = SmoothStep(
+                params_.bowImpactStartSlope,
+                fullSlope,
+                impactSlope);
             const float bowDepth = bowWater.height - bowWorld.y;
-            const float startDepth = std::max(params_.bowFlareStartDepth, 0.02f);
-            const float faceBlend = SmoothStep(-0.05f, startDepth, bowDepth);
+            const float startDepth = params_.bowImpactStartDepth;
+            const float fullDepth = std::max(params_.bowImpactFullDepth, startDepth + 0.01f);
+            const float faceBlend = SmoothStep(startDepth, fullDepth, bowDepth);
             const float responseBlend = Saturate(slopeBlend * speedBlend * faceBlend);
 
             if (responseBlend > 0.0f) {
@@ -2002,9 +2169,9 @@ ForceTorque BoatHydroController::ComputeForces(
                     0.5f * bowWaterDensity * forwardSpeed * forwardSpeed;
                 const float faceDepth =
                     Clamp(
-                        bowDepth + 0.08f,
+                        bowDepth - startDepth,
                         0.0f,
-                        std::max(params_.bowFlareFullDepth, 0.20f));
+                        std::max(fullDepth - startDepth, 0.20f));
                 const float referenceArea = std::max(
                     params_.beam * faceDepth,
                     params_.beam * params_.waterlineLength * 0.02f);
@@ -2021,8 +2188,6 @@ ForceTorque BoatHydroController::ComputeForces(
                 }
 
                 if (impactMagnitude > kTinySpeed) {
-                    const Vec3 pathDirection =
-                        NormalizeOr(relativeHorizontalVelocity, horizontalForward);
                     const Vec3 impactForce =
                         pathDirection * (-impactMagnitude) +
                         waterNormal *
@@ -2166,8 +2331,8 @@ ForceTorque BoatHydroController::ComputeForces(
             const Vec3 sternLocal(0.0f, params_.bowFlareProbeHeight, -halfLength * 0.82f);
             const Vec3 bowWorld = TransformPoint(body, bowLocal);
             const Vec3 sternWorld = TransformPoint(body, sternLocal);
-            const WaterSample bowWater = water.Sample(bowWorld);
-            const WaterSample sternWater = water.Sample(sternWorld);
+            const WaterSample bowWater = sampleHydroWater(bowWorld);
+            const WaterSample sternWater = sampleHydroWater(sternWorld);
             const float bowWaterDensity = EffectiveWaterDensity(params_, bowWater.aeration);
             const Vec3 waterNormal =
                 NormalizeOr(bowWater.normal, NormalizeOr(centerWaterSample.normal, worldUp));
@@ -2340,10 +2505,40 @@ ForceTorque BoatHydroController::ComputeForces(
                     params_.planingVentilationFullAreaRatio,
                     params_.planingVentilationCleanAreaRatio),
                 attachedSupportStart + 1.0e-4f);
-        const float attachedPlaningSupport = SmoothStep(
+        const float referencePlaningArea =
+            std::max(params_.beam * params_.waterlineLength, 0.01f);
+        float attachedPlaningSupport = SmoothStep(
             attachedSupportStart,
             attachedSupportFull,
             lastDebug_.planingAreaRatio);
+        float airedOutBlend = 0.0f;
+        float airedOutContactSupport = 0.0f;
+        float airedOutSupportBlend = 0.0f;
+        float airedOutCenterOfPressureZ = 0.0f;
+        if (params_.airedOutLiftToWeight > 0.0f &&
+            params_.airedOutFullFroude > params_.airedOutStartFroude) {
+            airedOutBlend = SmoothStep(
+                params_.airedOutStartFroude,
+                params_.airedOutFullFroude,
+                lastDebug_.planingLengthFroude);
+            const float airedOutFullAreaRatio =
+                std::max(params_.airedOutPlaningAreaCleanRatio, 1.0e-4f);
+            const float aftContactFullRatio =
+                std::max(params_.airedOutAftContactFullRatio, 1.0e-4f);
+            const float totalContactSupport =
+                Saturate(lastDebug_.planingAreaRatio / airedOutFullAreaRatio);
+            const float aftContactRatio =
+                Saturate(planing.aftProjectedArea / referencePlaningArea);
+            const float aftContactSupport =
+                Saturate(aftContactRatio / std::max(aftContactFullRatio, 1.0e-4f));
+            airedOutContactSupport = std::min(totalContactSupport, aftContactSupport);
+            airedOutSupportBlend = airedOutBlend * airedOutContactSupport;
+            airedOutCenterOfPressureZ =
+                -params_.waterlineLength * 0.5f +
+                params_.waterlineLength * Saturate(params_.airedOutCenterOfPressureFromTransom);
+            attachedPlaningSupport =
+                std::max(attachedPlaningSupport, airedOutSupportBlend);
+        }
 
         const Vec3 planingWaterNormal =
             NormalizeOr(planing.weightedWaterNormal, NormalizeOr(centerWaterSample.normal, worldUp));
@@ -2465,6 +2660,17 @@ ForceTorque BoatHydroController::ComputeForces(
                 lastDebug_.savitskyEquilibriumDragMagnitude = 0.0f;
                 lastDebug_.savitskyEquilibriumCenterOfPressureFraction = solvedCpFraction;
             }
+            if (airedOutBlend > 0.0f &&
+                airedOutContactSupport > 0.0f &&
+                body.mass > 0.0f) {
+                const float airedOutLiftUp =
+                    body.mass *
+                    params_.gravity *
+                    std::max(params_.airedOutLiftToWeight, 0.0f) *
+                    airedOutSupportBlend *
+                    ventilationLiftFactor;
+                targetLiftUp = std::max(targetLiftUp, airedOutLiftUp);
+            }
             lastDebug_.planingTargetLiftUp = targetLiftUp;
 
             const float cpFraction = solvedCpFraction;
@@ -2480,25 +2686,39 @@ ForceTorque BoatHydroController::ComputeForces(
                 averageLocal.y,
                 planing.minLocalZ + cpWettedLength * cpFraction);
             Vec3 appliedCpLocal = cpLocal;
+            Vec3 targetCpLocal = cpLocal;
+            if (airedOutSupportBlend > 0.0f) {
+                targetCpLocal.z +=
+                    (airedOutCenterOfPressureZ - targetCpLocal.z) *
+                    airedOutSupportBlend;
+            }
             planingCenterOfPressureStateUpdated = true;
             if (!planingCenterOfPressureStateValid_ ||
                 params_.planingCenterOfPressureResponse <= 0.0f) {
-                planingCenterOfPressureLocalState_ = cpLocal;
+                planingCenterOfPressureLocalState_ = targetCpLocal;
                 planingCenterOfPressureStateValid_ = true;
             } else {
                 const float cpBlend =
                     1.0f -
                     std::exp(-params_.planingCenterOfPressureResponse * safeDt);
                 planingCenterOfPressureLocalState_ +=
-                    (cpLocal - planingCenterOfPressureLocalState_) * Saturate(cpBlend);
+                    (targetCpLocal - planingCenterOfPressureLocalState_) * Saturate(cpBlend);
                 planingCenterOfPressureLocalState_.x =
                     Clamp(planingCenterOfPressureLocalState_.x, planing.minLocalX, planing.maxLocalX);
                 planingCenterOfPressureLocalState_.y = cpLocal.y;
+                const float cpMinLocalZ =
+                    airedOutSupportBlend > 0.0f
+                        ? std::min(planing.minLocalZ, airedOutCenterOfPressureZ)
+                        : planing.minLocalZ;
+                const float cpMaxLocalZ =
+                    airedOutSupportBlend > 0.0f
+                        ? std::max(planing.maxLocalZ, airedOutCenterOfPressureZ)
+                        : planing.maxLocalZ;
                 planingCenterOfPressureLocalState_.z =
-                    Clamp(planingCenterOfPressureLocalState_.z, planing.minLocalZ, planing.maxLocalZ);
+                    Clamp(planingCenterOfPressureLocalState_.z, cpMinLocalZ, cpMaxLocalZ);
             }
             appliedCpLocal = planingCenterOfPressureLocalState_;
-            lastDebug_.planingCenterOfPressureLag = Length(cpLocal - appliedCpLocal);
+            lastDebug_.planingCenterOfPressureLag = Length(targetCpLocal - appliedCpLocal);
             const Vec3 cpWorld = TransformPoint(body, appliedCpLocal);
             lastDebug_.planingCenterOfPressureWorld = cpWorld;
 
@@ -2759,26 +2979,47 @@ ForceTorque BoatHydroController::ComputeForces(
 
         const Vec3 propWorld = TransformPoint(body, params_.propellerLocalPosition);
         lastDebug_.propellerPositionWorld = propWorld;
-        const WaterSample propWater = water.Sample(propWorld);
+        const WaterSample propWater = sampleHydroWater(propWorld);
         lastDebug_.propellerAeration = Saturate(propWater.aeration);
         const float propellerWaterDensity =
             EffectiveWaterDensity(params_, lastDebug_.propellerAeration);
         const float propDepth = propWater.height - propWorld.y;
+        const Vec3 propRelativeVelocity =
+            PointVelocity(body, propWorld, centerOfMassWorld) - propWater.velocity;
+        const Vec3 propWaterNormal = NormalizeOr(propWater.normal, worldUp);
+        const float propEntrySpeed = std::max(-Dot(propRelativeVelocity, propWaterNormal), 0.0f);
+        const float wetReferenceArea =
+            std::max(params_.beam * params_.waterlineLength, 1.0f);
+        const float hullWetRatioForProp =
+            Saturate(lastDebug_.submergedArea / wetReferenceArea);
+        const float hullContactForProp =
+            SmoothStep(0.003f, 0.014f, hullWetRatioForProp);
+        const float airbornePropDepthAuthority =
+            SmoothStep(
+                std::max(params_.propellerFullSubmersionDepth * 0.12f, 0.025f),
+                std::max(params_.propellerFullSubmersionDepth * 0.85f, 0.085f),
+                propDepth);
         const float submersion = SmoothStep(
             0.0f,
             std::max(params_.propellerFullSubmersionDepth, 0.01f),
             propDepth);
         const float geometricSubmersion =
             std::pow(Saturate(submersion), std::max(params_.propellerVentilationExponent, 0.1f));
+        const float dryHullPropAuthority =
+            Saturate(hullContactForProp + (1.0f - hullContactForProp) * airbornePropDepthAuthority);
         const float driveUpTrim = std::max(Clamp(input.trim, -1.0f, 1.0f), 0.0f);
         const float steeringLoad = std::abs(Clamp(input.steering, -1.0f, 1.0f));
         const bool isDriven = absThrottle > 1.0e-4f;
-        const float ventilationTarget = isDriven
+        const float geometricVentilationTarget = isDriven
             ? Saturate(
                 (1.0f - geometricSubmersion) +
                 driveUpTrim * params_.propellerVentilationTrimScale * (1.0f - 0.45f * geometricSubmersion) +
                 steeringLoad * params_.propellerVentilationSteeringScale * (1.0f - geometricSubmersion))
             : 0.0f;
+        const float dryHullVentilationTarget =
+            isDriven ? (1.0f - hullContactForProp) * (1.0f - airbornePropDepthAuthority) : 0.0f;
+        const float ventilationTarget =
+            std::max(geometricVentilationTarget, dryHullVentilationTarget);
         const float ventilationRate = ventilationTarget > propellerVentilation_
             ? params_.propellerVentilationAttackRate
             : params_.propellerVentilationRecoveryRate;
@@ -2797,8 +3038,34 @@ ForceTorque BoatHydroController::ComputeForces(
                 Saturate(params_.propellerAerationMaxThrustLoss);
         const float ventilatedSubmersion =
             geometricSubmersion * Saturate(ventilationThrustFactor);
-        const float effectivePropellerSubmersion =
-            ventilatedSubmersion * Saturate(aerationThrustFactor);
+        float effectivePropellerSubmersion =
+            ventilatedSubmersion * Saturate(aerationThrustFactor) * dryHullPropAuthority;
+        if (params_.surfacePiercingPropMaxSubmersion < 1.0f &&
+            params_.surfacePiercingPropFullFroude > params_.surfacePiercingPropStartFroude) {
+            const float surfacePiercingSpeedBlend = SmoothStep(
+                params_.surfacePiercingPropStartFroude,
+                params_.surfacePiercingPropFullFroude,
+                lastDebug_.planingLengthFroude);
+            const float cappedSubmersion =
+                std::min(effectivePropellerSubmersion, Saturate(params_.surfacePiercingPropMaxSubmersion));
+            const float cappedEffectiveSubmersion =
+                effectivePropellerSubmersion +
+                (cappedSubmersion - effectivePropellerSubmersion) * surfacePiercingSpeedBlend;
+            const float hookUpBlend =
+                SmoothStep(
+                    std::max(params_.propellerReentryHookupStartSpeed, 0.0f),
+                    std::max(
+                        params_.propellerReentryHookupFullSpeed,
+                        params_.propellerReentryHookupStartSpeed + 0.01f),
+                    propEntrySpeed) *
+                SmoothStep(0.20f, 0.92f, geometricSubmersion) *
+                surfacePiercingSpeedBlend *
+                Saturate(params_.propellerReentryHookupMaxBlend);
+            effectivePropellerSubmersion =
+                cappedEffectiveSubmersion +
+                (effectivePropellerSubmersion - cappedEffectiveSubmersion) * hookUpBlend;
+            lastDebug_.propellerReentryHookup = hookUpBlend;
+        }
         lastDebug_.propellerSubmersion = effectivePropellerSubmersion;
         lastDebug_.propellerVentilation = propellerVentilation_;
 
@@ -2813,9 +3080,16 @@ ForceTorque BoatHydroController::ComputeForces(
                     Clamp(input.steering, -1.0f, 1.0f) * params_.maxSteeringAngleRadians * steeringScale);
             // Positive trim drives the thrust line downward in local space. With
             // the propeller below/aft of the center of mass, that creates the
-            // familiar bow-up drive-trim moment for planing boats.
+            // familiar bow-up drive-trim moment for planing boats. Fade only
+            // positive trim-out authority when the hull is dry so a half-wet
+            // surface prop cannot lever the boat into a bow-up flight rotation.
+            const float commandedTrim = Clamp(input.trim, -1.0f, 1.0f);
+            const float effectiveTrim =
+                commandedTrim > 0.0f
+                    ? commandedTrim * hullContactForProp
+                    : commandedTrim;
             const Quat trimPitch =
-                Quat::FromAxisAngle(Vec3::Right(), Clamp(input.trim, -1.0f, 1.0f) * params_.maxPropTrimRadians);
+                Quat::FromAxisAngle(Vec3::Right(), effectiveTrim * params_.maxPropTrimRadians);
 
             const Vec3 localThrustDirection = NormalizeOr(
                 (steeringYaw * trimPitch).Rotate(NormalizeOr(params_.propellerLocalDirection, Vec3::Forward())),
@@ -2825,8 +3099,7 @@ ForceTorque BoatHydroController::ComputeForces(
                 bodyForward);
 
             const float gearRatio = std::max(params_.propellerGearRatio, 0.1f);
-            const Vec3 relativeVelocity =
-                PointVelocity(body, propWorld, centerOfMassWorld) - propWater.velocity;
+            const Vec3 relativeVelocity = propRelativeVelocity;
             const float speedAlongThrust = Dot(relativeVelocity, worldThrustDirection);
             const float advanceSpeed = isDriven
                 ? std::max(speedAlongThrust * propSign, 0.0f)

@@ -140,6 +140,7 @@ public:
     OpenWaterSampleStats GetSampleStats() const { return sampleStats_; }
 
     WaterSample Sample(const Vec3& worldPosition) const override;
+    WaterSample SampleFiltered(const Vec3& worldPosition, float minWavelengthMeters) const override;
 
 private:
     float gravity_ = 9.80665f;

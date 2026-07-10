@@ -80,6 +80,15 @@ std::size_t CountFoamKind(const BoatWaterVfxSystem& vfx, BoatWaterEffectKind kin
         }));
 }
 
+std::size_t CountSprayKind(const BoatWaterVfxSystem& vfx, BoatWaterEffectKind kind) {
+    return static_cast<std::size_t>(std::count_if(
+        vfx.GetSprayParticles().begin(),
+        vfx.GetSprayParticles().end(),
+        [&](const BoatSprayParticle& particle) {
+            return particle.kind == kind;
+        }));
+}
+
 void TestBudgetsAndDrops() {
     BoatWaterVfxProfile profile;
     profile.maxFoamPatches = 2;
@@ -295,6 +304,43 @@ void TestExternalSprayBudgetAgingAndClassification() {
     assert(vfx.GetSprayParticles().empty());
 }
 
+void TestDebugImpactBurstEmitsChineAndEntrySpray() {
+    BoatWaterVfxProfile profile;
+    profile.maxSprayParticles = 256;
+    profile.maxFrameCommands = 128;
+    BoatWaterVfxSystem vfx(profile);
+
+    RigidBodyState body;
+    body.mass = 1200.0f;
+    body.linearVelocity = Vec3(0.0f, 0.0f, 28.0f);
+
+    BoatHydroParams params;
+    params.waterlineLength = 6.5f;
+    params.beam = 2.3f;
+
+    HydroDebugState debug;
+    debug.speed = 28.0f;
+    debug.speedThroughWater = 28.0f;
+    debug.speedOverGround = 28.0f;
+    debug.lengthFroude = 1.1f;
+    debug.planingLengthFroude = 1.1f;
+    debug.horizontalThroughWaterVelocity = Vec3(0.0f, 0.0f, 28.0f);
+    debug.submergedArea = 0.2f;
+    debug.submergedCentroidWorld = Vec3(0.0f, 0.0f, 0.0f);
+
+    FlatWaterSurface water;
+    vfx.TriggerDebugImpactBurst(0.95f, 0.35f);
+    vfx.Update(MakeInput(body, debug, params, water, Vec3(0.0f, 7.0f, -18.0f)));
+
+    assert(vfx.GetStats().forcedImpactBurstActive);
+    assert(vfx.GetStats().portImpactBurstEnergy > 0.5f);
+    assert(vfx.GetStats().starboardImpactBurstEnergy > 0.5f);
+    assert(CountSprayKind(vfx, BoatWaterEffectKind::Chine) > 0);
+    assert(CountSprayKind(vfx, BoatWaterEffectKind::Entry) > 0);
+    assert(vfx.GetStats().activeChineSprayParticleCount == CountSprayKind(vfx, BoatWaterEffectKind::Chine));
+    assert(vfx.GetStats().activeEntrySprayParticleCount == CountSprayKind(vfx, BoatWaterEffectKind::Entry));
+}
+
 void TestWakeMorphologyRespondsToHullFormAndPlaning() {
     RigidBodyState body;
     body.mass = 1200.0f;
@@ -391,6 +437,7 @@ int main() {
     TestEntryExitEventsAreOneShot();
     TestPropWashAndWakeRipple();
     TestExternalSprayBudgetAgingAndClassification();
+    TestDebugImpactBurstEmitsChineAndEntrySpray();
     TestWakeMorphologyRespondsToHullFormAndPlaning();
     TestDeterminism();
 

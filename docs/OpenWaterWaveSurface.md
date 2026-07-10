@@ -50,6 +50,12 @@ matters for boat feel. The hull should interact with moving water, not just a mo
 The exponential depth decay keeps short surface chop from unrealistically pushing deep submerged hull
 panels, trim tabs, rudders, and propellers with full surface velocity.
 
+`SampleFiltered(worldPosition, minWavelengthMeters)` uses the same math as `Sample`, but skips wind
+waves and wake pulses shorter than the requested wavelength. The boat controller uses this for
+`BoatHydroParams::physicsMinWavelength`, so hull-scale wave resistance and bow-impact probes can
+ignore visual chop while the unfiltered surface remains available for visuals, foam, and close water
+effects.
+
 The sampler also reports a lightweight `WaterSample::aeration` value around steep crests:
 
 ```text

@@ -14,6 +14,7 @@ add_library(BoatPhysics STATIC
     src/BoatPresets.cpp
     src/BoatWaterVfx.cpp
     src/CustomOcean.cpp
+    src/NearShoreWaveModel.cpp
     src/OpenWaterWaveSurface.cpp
     src/PropWashVisual.cpp
     src/SimpleBoatSimulator.cpp
@@ -65,6 +66,10 @@ add_executable(CustomOceanTests
 )
 
 target_link_libraries(CustomOceanTests PRIVATE BoatPhysics)
+target_compile_definitions(CustomOceanTests
+    PRIVATE
+        BOATPHYSICS_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+)
 
 add_executable(SpeedboatTuningSandbox
     samples/SpeedboatTuningSandbox.cpp

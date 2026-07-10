@@ -519,6 +519,12 @@ void OpenWaterWaveSurface::BuildWindSea(const WindSeaPreset& preset) {
 }
 
 WaterSample OpenWaterWaveSurface::Sample(const Vec3& worldPosition) const {
+    return SampleFiltered(worldPosition, 0.0f);
+}
+
+WaterSample OpenWaterWaveSurface::SampleFiltered(
+    const Vec3& worldPosition,
+    float minWavelengthMeters) const {
     const bool trackStats = sampleStatsEnabled_;
     if (trackStats) {
         ++sampleStats_.sampleCount;
@@ -530,6 +536,9 @@ WaterSample OpenWaterWaveSurface::Sample(const Vec3& worldPosition) const {
     float surfaceAeration = 0.0f;
 
     for (const WaveComponent& wave : waves_) {
+        if (wave.wavelength < minWavelengthMeters) {
+            continue;
+        }
         if (trackStats) {
             ++sampleStats_.waveHeightEvaluations;
         }
@@ -569,6 +578,9 @@ WaterSample OpenWaterWaveSurface::Sample(const Vec3& worldPosition) const {
     }
 
     for (const WakePulse& wake : wakePulses_) {
+        if (wake.wavelength < minWavelengthMeters) {
+            continue;
+        }
         float along = 0.0f;
         float cross = 0.0f;
         if (trackStats) {
@@ -632,6 +644,9 @@ WaterSample OpenWaterWaveSurface::Sample(const Vec3& worldPosition) const {
     Vec3 velocity = currentVelocity_;
     const float depthBelowSurface = std::max(height - worldPosition.y, 0.0f);
     for (const WaveComponent& wave : waves_) {
+        if (wave.wavelength < minWavelengthMeters) {
+            continue;
+        }
         if (trackStats) {
             ++sampleStats_.waveVelocityEvaluations;
         }
@@ -664,6 +679,9 @@ WaterSample OpenWaterWaveSurface::Sample(const Vec3& worldPosition) const {
     }
 
     for (const WakePulse& wake : wakePulses_) {
+        if (wake.wavelength < minWavelengthMeters) {
+            continue;
+        }
         float along = 0.0f;
         float cross = 0.0f;
         if (trackStats) {

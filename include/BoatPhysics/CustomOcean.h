@@ -2,15 +2,18 @@
 
 #include "BoatPhysics/BoatHydroController.h"
 #include "BoatPhysics/BoatWaterVfx.h"
+#include "BoatPhysics/NearShoreWaveModel.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace BoatPhysics {
 
 enum class CustomOceanPreset {
+    Still,
     Calm,
     MiamiModerate,
     Rough,
@@ -112,6 +115,7 @@ struct CustomOceanWakeSplat {
 struct CustomOceanStats {
     std::uint64_t sampleCount = 0;
     std::uint64_t ambientEvaluations = 0;
+    std::uint64_t nearShoreSamples = 0;
     std::uint64_t wakeSamples = 0;
     std::uint32_t wakeSplatCount = 0;
     std::uint32_t droppedWakeSplatCount = 0;
@@ -171,6 +175,9 @@ private:
 
 class CustomOceanSurface final : public IWaterSurface {
 public:
+    using NearShoreBathymetrySampler =
+        std::function<NearShoreBathymetrySample(const Vec3&)>;
+
     CustomOceanSurface();
     explicit CustomOceanSurface(const CustomOceanProfile& profile);
 
@@ -184,6 +191,13 @@ public:
     CustomOceanWakeBuffer& WakeBuffer() { return wakeBuffer_; }
     const CustomOceanWakeBuffer& WakeBuffer() const { return wakeBuffer_; }
     const std::vector<CustomOceanComponent>& GetComponents() const { return components_; }
+
+    void ConfigureNearShoreWaves(
+        const NearShoreWaveProfile& profile,
+        const std::vector<NearShoreCrossShorePoint>& crossShoreProfile,
+        NearShoreBathymetrySampler bathymetrySampler);
+    void ClearNearShoreWaves();
+    const NearShoreWaveModel& GetNearShoreWaveModel() const { return nearShoreWaves_; }
 
     void ResetStats();
     CustomOceanStats GetStats() const;
@@ -207,6 +221,8 @@ private:
     float timeSeconds_ = 0.0f;
     std::vector<CustomOceanComponent> components_;
     CustomOceanWakeBuffer wakeBuffer_;
+    NearShoreWaveModel nearShoreWaves_;
+    NearShoreBathymetrySampler nearShoreBathymetrySampler_;
     mutable CustomOceanStats stats_;
 };
 

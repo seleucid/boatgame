@@ -3,12 +3,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace BoatPhysics {
 namespace {
 
 constexpr float kTwoPi = 2.0f * Pi;
 constexpr float kKelvinWakeAngle = 19.47f;
+constexpr bool kWakeFoamEnabled = true;
+constexpr bool kWakeFoamContributesToPhysicsAeration = false;
+constexpr bool kWakeDisplacementContributesToPhysics = false;
 
 float Hash01(std::uint32_t& state) {
     state = state * 1664525u + 1013904223u;
@@ -86,7 +90,7 @@ float WakeBreakupNoise(float worldX, float worldZ) {
 CustomOceanWakeSample ClampWakeSample(const CustomOceanWakeSample& sample) {
     CustomOceanWakeSample clean;
     clean.displacement = Clamp(sample.displacement, -0.65f, 0.65f);
-    clean.foam = Saturate(sample.foam);
+    clean.foam = kWakeFoamEnabled ? Saturate(sample.foam) : 0.0f;
     clean.flatten = Saturate(sample.flatten);
     clean.turbulence = Saturate(sample.turbulence);
     clean.hullMask = Saturate(sample.hullMask);
@@ -116,6 +120,24 @@ CustomOceanProfile MakeCustomOceanProfile(CustomOceanPreset preset) {
     profile.appearance.glintStrength = 1.35f;
 
     switch (preset) {
+    case CustomOceanPreset::Still:
+        profile.seed = 101u;
+        profile.windSpeed = 0.0f;
+        profile.currentVelocity = Vec3::Zero();
+        profile.significantWaveHeight = 0.0f;
+        profile.amplitudeScale = 0.0f;
+        profile.chopScale = 0.0f;
+        profile.crestSharpness = 0.0f;
+        profile.swellHeight = 0.0f;
+        profile.swellComponentCount = 0;
+        profile.physicsComponentCount = 0;
+        profile.whitecapSlopeStart = 1.0f;
+        profile.whitecapSlopeFull = 1.0f;
+        profile.whitecapHeightStart = 1.0f;
+        profile.whitecapHeightFull = 1.0f;
+        profile.appearance.glintStrength = 1.05f;
+        break;
+
     case CustomOceanPreset::Calm:
         profile.seed = 193u;
         profile.windSpeed = 4.8f;
@@ -123,12 +145,12 @@ CustomOceanProfile MakeCustomOceanProfile(CustomOceanPreset preset) {
         profile.amplitudeScale = 0.82f;
         profile.chopScale = 0.38f;
         profile.crestSharpness = 0.20f;
-        profile.swellHeight = 1.05f;
-        profile.swellWavelength = 68.0f;
+        profile.swellHeight = 0.32f;
+        profile.swellWavelength = 58.0f;
         profile.swellDirection = Vec3(0.58f, 0.0f, 1.0f);
         profile.swellComponentCount = 5;
         profile.swellDirectionalSpreadDegrees = 7.0f;
-        profile.swellSteepness = 0.50f;
+        profile.swellSteepness = 0.32f;
         profile.swellCrestSharpness = 0.06f;
         profile.physicsComponentCount = 24;
         profile.whitecapSlopeStart = 0.30f;
@@ -162,24 +184,24 @@ CustomOceanProfile MakeCustomOceanProfile(CustomOceanPreset preset) {
 
     case CustomOceanPreset::DeepOcean:
         profile.seed = 1229u;
-        profile.windSpeed = 30.0f;
+        profile.windSpeed = 18.0f;
         profile.windDirection = Vec3(0.42f, 0.0f, 1.0f);
-        profile.significantWaveHeight = 8.0f;
-        profile.amplitudeScale = 1.85f;
-        profile.chopScale = 0.68f;
-        profile.crestSharpness = 0.42f;
-        profile.swellHeight = 2.25f;
-        profile.swellWavelength = 140.0f;
+        profile.significantWaveHeight = 3.0f;
+        profile.amplitudeScale = 1.35f;
+        profile.chopScale = 0.62f;
+        profile.crestSharpness = 0.36f;
+        profile.swellHeight = 1.35f;
+        profile.swellWavelength = 125.0f;
         profile.swellDirection = Vec3(0.34f, 0.0f, 1.0f);
         profile.swellComponentCount = 4;
         profile.swellDirectionalSpreadDegrees = 8.0f;
-        profile.swellSteepness = 0.42f;
+        profile.swellSteepness = 0.38f;
         profile.swellCrestSharpness = 0.05f;
-        profile.physicsComponentCount = 32;
-        profile.whitecapSlopeStart = 0.14f;
-        profile.whitecapSlopeFull = 0.42f;
-        profile.whitecapHeightStart = 0.44f;
-        profile.whitecapHeightFull = 1.65f;
+        profile.physicsComponentCount = 40;
+        profile.whitecapSlopeStart = 0.20f;
+        profile.whitecapSlopeFull = 0.54f;
+        profile.whitecapHeightStart = 0.20f;
+        profile.whitecapHeightFull = 0.72f;
         profile.appearance.appearance = CustomOceanAppearance::OpenOcean;
         profile.appearance.shallowWaterColor = Vec3(0.060f, 0.470f, 0.740f);
         profile.appearance.deepWaterColor = Vec3(0.004f, 0.055f, 0.170f);
@@ -303,7 +325,7 @@ void CustomOceanWakeBuffer::Advance(float fixedDt, const CustomOceanProfile& pro
     for (std::size_t i = 0; i < cells_.size(); ++i) {
         CustomOceanWakeSample sample = cells_[i];
         sample.displacement *= displacementDecay;
-        sample.foam *= foamDecay;
+        sample.foam = kWakeFoamEnabled ? sample.foam * foamDecay : 0.0f;
         sample.flatten *= flattenDecay;
         sample.turbulence *= turbulenceDecay;
         sample.hullMask = 0.0f;
@@ -322,9 +344,9 @@ void CustomOceanWakeBuffer::Advance(float fixedDt, const CustomOceanProfile& pro
             blurred.displacement =
                 c.displacement * 0.70f +
                 (l.displacement + r.displacement + u.displacement + d.displacement) * 0.075f;
-            blurred.foam =
-                c.foam * 0.82f +
-                (l.foam + r.foam + u.foam + d.foam) * 0.045f;
+            blurred.foam = kWakeFoamEnabled
+                ? c.foam * 0.82f + (l.foam + r.foam + u.foam + d.foam) * 0.045f
+                : 0.0f;
             blurred.flatten =
                 c.flatten * 0.88f +
                 (l.flatten + r.flatten + u.flatten + d.flatten) * 0.030f;
@@ -415,7 +437,7 @@ void CustomOceanWakeBuffer::AddSplat(const CustomOceanWakeSplat& splat) {
             CustomOceanWakeSample& cell = cells_[Index(x, z)];
             cell.displacement =
                 Clamp(cell.displacement + splat.displacement * mask, -1.25f, 1.25f);
-            cell.foam = Saturate(cell.foam + splat.foam * foamMask);
+            cell.foam = kWakeFoamEnabled ? Saturate(cell.foam + splat.foam * foamMask) : 0.0f;
             cell.flatten = Saturate(cell.flatten + splat.flatten * mask);
             cell.turbulence = Saturate(cell.turbulence + splat.turbulence * mask);
             wrote = true;
@@ -646,6 +668,19 @@ CustomOceanStats CustomOceanSurface::GetStats() const {
     CustomOceanStats stats = stats_;
     wakeBuffer_.FillStats(stats);
     return stats;
+}
+
+void CustomOceanSurface::ConfigureNearShoreWaves(
+    const NearShoreWaveProfile& profile,
+    const std::vector<NearShoreCrossShorePoint>& crossShoreProfile,
+    NearShoreBathymetrySampler bathymetrySampler) {
+    nearShoreWaves_.Build(profile, crossShoreProfile);
+    nearShoreBathymetrySampler_ = std::move(bathymetrySampler);
+}
+
+void CustomOceanSurface::ClearNearShoreWaves() {
+    nearShoreWaves_.Clear();
+    nearShoreBathymetrySampler_ = {};
 }
 
 void CustomOceanSurface::BuildSpectrum() {
@@ -905,14 +940,50 @@ WaterSample CustomOceanSurface::SampleFiltered(
     ++stats_.sampleCount;
 
     const AmbientEval ambient = EvaluateAmbient(worldPosition, minWavelengthMeters);
+    NearShoreSurfaceSample nearShore;
+    if (nearShoreWaves_.IsValid() &&
+        nearShoreBathymetrySampler_ &&
+        nearShoreWaves_.GetDeepWaterWavelengthMeters() >= minWavelengthMeters) {
+        ++stats_.nearShoreSamples;
+        const NearShoreBathymetrySample bathymetry =
+            nearShoreBathymetrySampler_(worldPosition);
+        nearShore = nearShoreWaves_.SampleSurface(
+            worldPosition,
+            profile_.meanHeight,
+            timeSeconds_,
+            bathymetry);
+    }
+
+    const float nearShoreBlend = nearShore.valid ? Saturate(nearShore.blend) : 0.0f;
+    const float ambientMotionScale = 1.0f - nearShoreBlend;
+    const float transformedHeightDelta =
+        ambient.heightDelta * ambientMotionScale +
+        nearShore.heightDelta * nearShoreBlend;
+    const float transformedDhdx =
+        ambient.dhdx * ambientMotionScale +
+        nearShore.dhdx * nearShoreBlend;
+    const float transformedDhdz =
+        ambient.dhdz * ambientMotionScale +
+        nearShore.dhdz * nearShoreBlend;
+    const Vec3 ambientOrbitalVelocity = ambient.velocity - profile_.currentVelocity;
+    const Vec3 transformedVelocity =
+        profile_.currentVelocity +
+        ambientOrbitalVelocity * ambientMotionScale +
+        nearShore.orbitalVelocity * nearShoreBlend;
+    const float transformedWhitecap =
+        ambient.whitecap * ambientMotionScale +
+        std::max(ambient.whitecap, nearShore.aeration) * nearShoreBlend;
+
     ++stats_.wakeSamples;
     const CustomOceanWakeSample wake = wakeBuffer_.Sample(worldPosition);
+    const bool includeWakeShape =
+        kWakeDisplacementContributesToPhysics || minWavelengthMeters <= 0.0f;
 
-    const float flatten = Saturate(wake.flatten);
+    const float flatten = includeWakeShape ? Saturate(wake.flatten) : 0.0f;
     const float height =
         profile_.meanHeight +
-        ambient.heightDelta * (1.0f - flatten) +
-        wake.displacement;
+        transformedHeightDelta * (1.0f - flatten) +
+        (includeWakeShape ? wake.displacement : 0.0f);
 
     const float normalSpacing = 0.65f;
     const CustomOceanWakeSample wakeX0 =
@@ -924,25 +995,29 @@ WaterSample CustomOceanSurface::SampleFiltered(
     const CustomOceanWakeSample wakeZ1 =
         wakeBuffer_.Sample(worldPosition + Vec3(0.0f, 0.0f, normalSpacing));
 
-    const float wakeDhdx =
-        (wakeX1.displacement - wakeX0.displacement) / (2.0f * normalSpacing);
-    const float wakeDhdz =
-        (wakeZ1.displacement - wakeZ0.displacement) / (2.0f * normalSpacing);
+    const float wakeDhdx = includeWakeShape
+        ? (wakeX1.displacement - wakeX0.displacement) / (2.0f * normalSpacing)
+        : 0.0f;
+    const float wakeDhdz = includeWakeShape
+        ? (wakeZ1.displacement - wakeZ0.displacement) / (2.0f * normalSpacing)
+        : 0.0f;
 
     WaterSample sample;
     sample.height = height;
     sample.normal = NormalizeOr(
         Vec3(
-            -(ambient.dhdx * (1.0f - flatten) + wakeDhdx),
+            -(transformedDhdx * (1.0f - flatten) + wakeDhdx),
             1.0f,
-            -(ambient.dhdz * (1.0f - flatten) + wakeDhdz)),
+            -(transformedDhdz * (1.0f - flatten) + wakeDhdz)),
         Vec3::Up());
-    sample.velocity = ambient.velocity * (1.0f - flatten) + profile_.currentVelocity * flatten;
+    sample.velocity = transformedVelocity * (1.0f - flatten) + profile_.currentVelocity * flatten;
     sample.windVelocity = HorizontalDirectionOrForward(profile_.windDirection) * profile_.windSpeed;
+    const float wakeAeration = kWakeFoamContributesToPhysicsAeration
+        ? wake.foam * 0.85f + wake.turbulence * 0.30f
+        : 0.0f;
     sample.aeration = Saturate(
-        ambient.whitecap * (1.0f - flatten * 0.65f) +
-        wake.foam * 0.85f +
-        wake.turbulence * 0.30f);
+        transformedWhitecap * (1.0f - flatten * 0.65f) +
+        wakeAeration);
     return sample;
 }
 
