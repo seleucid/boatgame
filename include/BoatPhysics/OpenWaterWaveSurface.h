@@ -95,6 +95,12 @@ WindSeaPreset MakeOpenWaterSeaPreset(
     const Vec3& windDirection = Vec3(0.25f, 0.0f, 1.0f),
     std::uint32_t seed = 0);
 
+// Deterministic short, steep, directionally spread sea used to calibrate the
+// repeated unload/re-entry cadence of a long offshore deep-V hull.
+WindSeaPreset MakeApacheReferenceSeaPreset(
+    const Vec3& dominantDirection = Vec3(0.12f, 0.0f, 1.0f),
+    std::uint32_t seed = 4141);
+
 class OpenWaterWaveSurface final : public IWaterSurface {
 public:
     OpenWaterWaveSurface();

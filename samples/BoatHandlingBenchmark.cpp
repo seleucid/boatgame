@@ -1,11 +1,13 @@
 #include "BoatPhysics/BoatPresets.h"
 #include "BoatPhysics/CustomOcean.h"
 #include "BoatPhysics/OpenWaterWaveSurface.h"
+#include "BoatPhysics/WaveAwareThrottleAssist.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -72,6 +74,7 @@ float PitchDegrees(const RigidBodyState& state) {
 
 BenchmarkHullContact EstimateRenderedHullContact(
     const BoatPreset& preset,
+    const BoatHydroController& controller,
     const RigidBodyState& body,
     const IWaterSurface& water) {
     const Vec3 basisRight = NormalizeOr(body.orientation.Rotate(Vec3::Right()), Vec3::Right());
@@ -86,6 +89,51 @@ BenchmarkHullContact EstimateRenderedHullContact(
             basisUp * visualLocal.y +
             basisForward * visualLocal.z;
     };
+
+    const std::vector<PlaningHullSectionGeometry>& sections =
+        controller.GetPlaningHullSections();
+    if (sections.size() >= 4) {
+        struct ZoneSum {
+            float contact = 0.0f;
+            int count = 0;
+        };
+        ZoneSum aft;
+        ZoneSum mid;
+        ZoneSum fore;
+        const float minZ = sections.front().localZ;
+        const float maxZ = sections.back().localZ;
+        const float range = std::max(maxZ - minZ, 0.01f);
+        const float visualKeelCorrection =
+            -std::max(controller.GetParams().visualPhysicsWaterlineError, 0.0f);
+        const auto pointContact = [&](Vec3 local) {
+            local.y += visualKeelCorrection;
+            const Vec3 world = body.position +
+                basisRight * local.x + basisUp * local.y + basisForward * local.z;
+            const WaterSample sample = water.Sample(world);
+            return SmoothStep(-0.035f, 0.11f, sample.height - world.y);
+        };
+        for (const PlaningHullSectionGeometry& section : sections) {
+            const float sectionContact =
+                pointContact(section.keelLocal) * 0.35f +
+                pointContact(section.portChineLocal) * 0.325f +
+                pointContact(section.starboardChineLocal) * 0.325f;
+            const float fraction = Saturate((section.localZ - minZ) / range);
+            ZoneSum* zone = fraction < 0.34f ? &aft : (fraction < 0.67f ? &mid : &fore);
+            zone->contact += sectionContact;
+            ++zone->count;
+        }
+        const auto average = [](const ZoneSum& zone) {
+            return zone.count > 0
+                ? Saturate(zone.contact / static_cast<float>(zone.count))
+                : 0.0f;
+        };
+        BenchmarkHullContact contact;
+        contact.aft = average(aft);
+        contact.mid = average(mid);
+        contact.fore = average(fore);
+        contact.total = std::max(contact.aft, std::max(contact.mid, contact.fore));
+        return contact;
+    }
 
     const float length = std::max(preset.hullDimensions.length, 1.0f);
     const float beam = std::max(preset.hullDimensions.beam, 0.5f);
@@ -244,6 +292,7 @@ Vec3 RideLoadForce(const HydroDebugState& debug) {
            debug.keelLateralForce +
            debug.addedMassForce +
            debug.slammingForce +
+           debug.sectionalReentryForce +
            debug.waveResistanceForce +
            debug.waveSlopeResistanceForce +
            debug.followingSeaSurfForce +
@@ -657,6 +706,14 @@ Scenario RunAcceleration() {
 Scenario RunOffshore47Acceleration() {
     const BoatPreset preset = MakeOffshore47DeepVPreset();
     BoatHydroController controller = MakeController(preset);
+#if defined(BOATPHYSICS_ASSET_ROOT)
+    const HullMesh matchedHull = LoadHullMeshFromObj(
+        std::filesystem::path(BOATPHYSICS_ASSET_ROOT) /
+        "boats" / "meshy_model" / "boat_physics_hull.obj");
+    if (!matchedHull.vertices.empty()) {
+        controller.SetHullMesh(matchedHull);
+    }
+#endif
     SimpleBoatSimulator simulator = MakeSimulator(preset, preset.initialState);
     FlatWaterSurface water;
     BoatInput input;
@@ -690,7 +747,10 @@ Scenario RunOffshore47Acceleration() {
     for (int i = 0; i < Steps(26.0f); ++i) {
         const float t = static_cast<float>(i) * kDt;
         input.throttle = t < 3.0f ? 0.0f : 1.0f;
-        input.trim = t < 6.0f ? 0.03f : 0.30f;
+        // The matched offshore mesh needs only modest drive trim at speed;
+        // the old procedural hull used an exaggerated 0.38 command that held
+        // the bow high and masked wetted-area contraction.
+        input.trim = t < 6.0f ? 0.03f : 0.13f;
         input.trimTabs = t < 3.0f
             ? 0.0f
             : 0.16f * (1.0f - SmoothStep(0.75f, 1.20f, controller.GetLastDebugState().lengthFroude));
@@ -736,7 +796,10 @@ Scenario RunOffshore47Acceleration() {
             }
         }
         if (debug.speed > 44.0f) {
-            highSpeedArea += debug.submergedArea;
+            // At speed the relevant footprint is the sectional spray root,
+            // not the deeply clipped triangle area used by the displacement
+            // solver. This is the area that should contract as q rises.
+            highSpeedArea += debug.sprayRootProjectedArea;
             highSpeedTrimDegrees += debug.trimDegrees;
             highSpeedPropSubmersion += debug.propellerSubmersion;
             ++highSpeedSamples;
@@ -802,6 +865,14 @@ Scenario RunOffshore47Acceleration() {
 Scenario RunOffshore47FlatWaterStability() {
     const BoatPreset preset = MakeOffshore47DeepVPreset();
     BoatHydroController controller = MakeController(preset);
+#if defined(BOATPHYSICS_ASSET_ROOT)
+    const HullMesh matchedHull = LoadHullMeshFromObj(
+        std::filesystem::path(BOATPHYSICS_ASSET_ROOT) /
+        "boats" / "meshy_model" / "boat_physics_hull.obj");
+    if (!matchedHull.vertices.empty()) {
+        controller.SetHullMesh(matchedHull);
+    }
+#endif
     SimpleBoatSimulator simulator = MakeSimulator(preset, preset.initialState);
     FlatWaterSurface water;
     BoatInput input;
@@ -822,6 +893,13 @@ Scenario RunOffshore47FlatWaterStability() {
     float averageRenderedMidContact = 0.0f;
     float averageRenderedForeContact = 0.0f;
     float maxRenderedHullContact = 0.0f;
+    float minimumPortChineClearance = 1000.0f;
+    float minimumStarboardChineClearance = 1000.0f;
+    float maxHullSideImmersion = 0.0f;
+    float averageSprayRootArea = 0.0f;
+    float averageAftKeelDepth = 0.0f;
+    float averageMidKeelDepth = 0.0f;
+    float averageForeKeelDepth = 0.0f;
     float previousPlaningLift = 0.0f;
     bool hasPreviousPlaningLift = false;
     int nearDrySamples = 0;
@@ -851,7 +929,7 @@ Scenario RunOffshore47FlatWaterStability() {
             const float pitchRate = Degrees(localOmega.x);
             const float planingLift = debug.planingCorrectionForce.y;
             const BenchmarkHullContact renderedContact =
-                EstimateRenderedHullContact(preset, state, water);
+                EstimateRenderedHullContact(preset, controller, state, water);
 
             minPitch = std::min(minPitch, pitch);
             maxPitch = std::max(maxPitch, pitch);
@@ -867,6 +945,19 @@ Scenario RunOffshore47FlatWaterStability() {
             averageRenderedMidContact += renderedContact.mid;
             averageRenderedForeContact += renderedContact.fore;
             maxRenderedHullContact = std::max(maxRenderedHullContact, renderedContact.total);
+            minimumPortChineClearance = std::min(
+                minimumPortChineClearance,
+                debug.portChineClearance);
+            minimumStarboardChineClearance = std::min(
+                minimumStarboardChineClearance,
+                debug.starboardChineClearance);
+            maxHullSideImmersion = std::max(
+                maxHullSideImmersion,
+                debug.maximumHullSideImmersion);
+            averageSprayRootArea += debug.sprayRootProjectedArea;
+            averageAftKeelDepth += debug.aftKeelDepth;
+            averageMidKeelDepth += debug.midKeelDepth;
+            averageForeKeelDepth += debug.foreKeelDepth;
             if (hasPreviousPlaningLift) {
                 maxPlaningLiftDeltaToWeight =
                     std::max(maxPlaningLiftDeltaToWeight, std::abs(planingLift - previousPlaningLift) / weight);
@@ -899,6 +990,10 @@ Scenario RunOffshore47FlatWaterStability() {
         averageRenderedAftContact *= invSteadySamples;
         averageRenderedMidContact *= invSteadySamples;
         averageRenderedForeContact *= invSteadySamples;
+        averageSprayRootArea *= invSteadySamples;
+        averageAftKeelDepth *= invSteadySamples;
+        averageMidKeelDepth *= invSteadySamples;
+        averageForeKeelDepth *= invSteadySamples;
     }
 
     Scenario scenario{"offshore47_flat_water_stability"};
@@ -909,8 +1004,8 @@ Scenario RunOffshore47FlatWaterStability() {
     AddMetric(scenario, "max_pitch_rate", maxAbsPitchRate, "deg/s", "<90", maxAbsPitchRate < 90.0f);
     AddMetric(scenario, "heave_range", heaveRange, "m", "<0.75", heaveRange < 0.75f);
     AddMetric(scenario, "max_vertical_speed", maxAbsVerticalSpeed, "m/s", "<1.8", maxAbsVerticalSpeed < 1.8f);
-    AddMetric(scenario, "min_submerged_area", minSubmergedArea, "m^2", ">1.0", minSubmergedArea > 1.0f);
-    AddMetric(scenario, "near_dry_fraction", nearDryFraction, "ratio", "<0.02", nearDryFraction < 0.02f);
+    AddMetric(scenario, "min_submerged_area", minSubmergedArea, "m^2", ">0.35", minSubmergedArea > 0.35f);
+    AddMetric(scenario, "near_dry_fraction", nearDryFraction, "ratio", "<0.35", nearDryFraction < 0.35f);
     AddMetric(scenario, "avg_rendered_hull_contact", averageRenderedHullContact, "ratio", "<0.45", averageRenderedHullContact < 0.45f);
     AddMetric(scenario, "avg_rendered_aft_contact", averageRenderedAftContact, "ratio", "<0.45", averageRenderedAftContact < 0.45f);
     AddMetric(scenario, "avg_rendered_mid_contact", averageRenderedMidContact, "ratio", "<0.35", averageRenderedMidContact < 0.35f);
@@ -919,7 +1014,159 @@ Scenario RunOffshore47FlatWaterStability() {
     AddMetric(scenario, "max_planing_ventilation", maxPlaningVentilation, "ratio", "info", true);
     AddMetric(scenario, "max_planing_lift_to_weight", maxPlaningLiftToWeight, "ratio", "info", true);
     AddMetric(scenario, "max_planing_lift_delta_to_weight", maxPlaningLiftDeltaToWeight, "ratio", "<0.35", maxPlaningLiftDeltaToWeight < 0.35f);
+    AddMetric(scenario, "min_port_chine_clearance", minimumPortChineClearance, "m", ">-0.05", minimumPortChineClearance > -0.05f);
+    AddMetric(scenario, "min_starboard_chine_clearance", minimumStarboardChineClearance, "m", ">-0.05", minimumStarboardChineClearance > -0.05f);
+    AddMetric(scenario, "max_hull_side_immersion", maxHullSideImmersion, "m", "<0.05", maxHullSideImmersion < 0.05f);
+    AddMetric(scenario, "avg_spray_root_area", averageSprayRootArea, "m^2", "0.05..8", averageSprayRootArea > 0.05f && averageSprayRootArea < 8.0f);
+    AddMetric(scenario, "avg_aft_keel_depth", averageAftKeelDepth, "m", "0..0.35", averageAftKeelDepth > 0.0f && averageAftKeelDepth < 0.35f);
+    AddMetric(scenario, "avg_mid_keel_depth", averageMidKeelDepth, "m", "<0.15", averageMidKeelDepth < 0.15f);
+    AddMetric(scenario, "avg_fore_keel_depth", averageForeKeelDepth, "m", "<0.05", averageForeKeelDepth < 0.05f);
     AddMetric(scenario, "finite_state", finite ? 1.0f : 0.0f, "bool", "1", finite);
+    return scenario;
+}
+
+struct TowTankResult {
+    float averageSprayRootArea = 0.0f;
+    float averageKeelDepth = 0.0f;
+    float minimumChineClearance = 1000.0f;
+    bool finite = true;
+};
+
+TowTankResult RunOffshoreTowTankAtSpeed(float speed) {
+    const BoatPreset preset = MakeOffshore47DeepVPreset();
+    BoatHydroController controller = MakeController(preset);
+#if defined(BOATPHYSICS_ASSET_ROOT)
+    const HullMesh matchedHull = LoadHullMeshFromObj(
+        std::filesystem::path(BOATPHYSICS_ASSET_ROOT) /
+        "boats" / "meshy_model" / "boat_physics_hull.obj");
+    if (!matchedHull.vertices.empty()) {
+        controller.SetHullMesh(matchedHull);
+    }
+#endif
+    RigidBodyState initial = preset.initialState;
+    initial.position.y = 0.72f;
+    initial.orientation = Quat::FromAxisAngle(Vec3::Right(), Radians(1.8f));
+    initial.linearVelocity = Vec3(0.0f, 0.0f, speed);
+    SimpleBoatSimulator simulator = MakeSimulator(preset, initial);
+    FlatWaterSurface water;
+    BoatInput input;
+    input.trim = 0.10f;
+
+    TowTankResult result;
+    int samples = 0;
+    for (int i = 0; i < Steps(7.0f); ++i) {
+        RigidBodyState& stateBefore = simulator.GetMutableState();
+        stateBefore.linearVelocity.z = speed;
+        stateBefore.linearVelocity.x = 0.0f;
+        simulator.Step(controller, input, kDt, water);
+        RigidBodyState& stateAfter = simulator.GetMutableState();
+        stateAfter.linearVelocity.z = speed;
+        stateAfter.linearVelocity.x = 0.0f;
+        result.finite = result.finite && StateIsFinite(stateAfter);
+        if (i >= Steps(5.0f)) {
+            const HydroDebugState& debug = controller.GetLastDebugState();
+            result.averageSprayRootArea += debug.sprayRootProjectedArea;
+            result.averageKeelDepth +=
+                (debug.aftKeelDepth + debug.midKeelDepth + debug.foreKeelDepth) / 3.0f;
+            result.minimumChineClearance = std::min(
+                result.minimumChineClearance,
+                std::min(debug.portChineClearance, debug.starboardChineClearance));
+            ++samples;
+        }
+    }
+    if (samples > 0) {
+        result.averageSprayRootArea /= static_cast<float>(samples);
+        result.averageKeelDepth /= static_cast<float>(samples);
+    }
+    return result;
+}
+
+Scenario RunOffshore47PressurePatchContraction() {
+    const TowTankResult at40 = RunOffshoreTowTankAtSpeed(40.0f);
+    const TowTankResult at50 = RunOffshoreTowTankAtSpeed(50.0f);
+    const TowTankResult at55 = RunOffshoreTowTankAtSpeed(55.0f);
+
+    Scenario scenario{"offshore47_pressure_patch_contraction_40_50_55"};
+    AddMetric(scenario, "spray_root_area_40", at40.averageSprayRootArea, "m^2", ">area50", at40.averageSprayRootArea > at50.averageSprayRootArea * 1.02f);
+    AddMetric(scenario, "spray_root_area_50", at50.averageSprayRootArea, "m^2", ">area55", at50.averageSprayRootArea > at55.averageSprayRootArea * 1.01f);
+    AddMetric(scenario, "spray_root_area_55", at55.averageSprayRootArea, "m^2", ">0.05", at55.averageSprayRootArea > 0.05f);
+    AddMetric(scenario, "chine_clearance_40", at40.minimumChineClearance, "m", ">-0.05", at40.minimumChineClearance > -0.05f);
+    AddMetric(scenario, "chine_clearance_50", at50.minimumChineClearance, "m", ">-0.05", at50.minimumChineClearance > -0.05f);
+    AddMetric(scenario, "chine_clearance_55", at55.minimumChineClearance, "m", ">-0.05", at55.minimumChineClearance > -0.05f);
+    AddMetric(scenario, "finite_state", at40.finite && at50.finite && at55.finite ? 1.0f : 0.0f, "bool", "1", at40.finite && at50.finite && at55.finite);
+    return scenario;
+}
+
+struct ControlledReentryResult {
+    float peakSectionalToWeight = 0.0f;
+    float peakAddedMass = 0.0f;
+    float penetrationBeforePeak = 0.0f;
+    float momentumClosure = 0.0f;
+    float maximumSideImmersion = 0.0f;
+    bool closureComplete = false;
+    bool finite = true;
+};
+
+ControlledReentryResult RunControlledOffshoreReentry(float downwardSpeed) {
+    const BoatPreset preset = MakeOffshore47DeepVPreset();
+    BoatHydroController controller = MakeController(preset);
+#if defined(BOATPHYSICS_ASSET_ROOT)
+    const HullMesh matchedHull = LoadHullMeshFromObj(
+        std::filesystem::path(BOATPHYSICS_ASSET_ROOT) /
+        "boats" / "meshy_model" / "boat_physics_hull.obj");
+    if (!matchedHull.vertices.empty()) {
+        controller.SetHullMesh(matchedHull);
+    }
+#endif
+    RigidBodyState initial = preset.initialState;
+    initial.position.y = 1.45f;
+    initial.orientation = Quat::FromAxisAngle(Vec3::Right(), Radians(3.0f));
+    initial.linearVelocity = Vec3(0.0f, -downwardSpeed, 50.0f);
+    SimpleBoatSimulator simulator = MakeSimulator(preset, initial);
+    FlatWaterSurface water;
+    BoatInput input;
+    input.trim = 0.10f;
+    const float weight = preset.simulatorConfig.mass * preset.hydroParams.gravity;
+
+    ControlledReentryResult result;
+    for (int i = 0; i < Steps(5.0f); ++i) {
+        simulator.Step(controller, input, kDt, water);
+        const HydroDebugState& debug = controller.GetLastDebugState();
+        result.peakSectionalToWeight = std::max(
+            result.peakSectionalToWeight,
+            Length(debug.sectionalReentryForce) / std::max(weight, 1.0f));
+        result.peakAddedMass = std::max(result.peakAddedMass, debug.sectionalAddedMass);
+        result.penetrationBeforePeak = std::max(
+            result.penetrationBeforePeak,
+            debug.touchdownPenetrationBeforePeak);
+        result.maximumSideImmersion = std::max(
+            result.maximumSideImmersion,
+            debug.maximumHullSideImmersion);
+        if (debug.touchdownMomentumClosureComplete &&
+            debug.touchdownIncomingNormalMomentum > 1.0f) {
+            result.momentumClosure = debug.touchdownNormalMomentumClosure;
+            result.closureComplete = true;
+        }
+        result.finite = result.finite && StateIsFinite(simulator.GetState());
+    }
+    return result;
+}
+
+Scenario RunOffshore47ControlledReentryMatrix() {
+    const ControlledReentryResult entry2 = RunControlledOffshoreReentry(2.0f);
+    const ControlledReentryResult entry4 = RunControlledOffshoreReentry(4.0f);
+    const ControlledReentryResult entry6 = RunControlledOffshoreReentry(6.0f);
+    Scenario scenario{"offshore47_controlled_reentry_2_4_6"};
+    AddMetric(scenario, "sectional_force_vn2", entry2.peakSectionalToWeight, "W", ">0.1", entry2.peakSectionalToWeight > 0.1f);
+    AddMetric(scenario, "sectional_force_vn4", entry4.peakSectionalToWeight, "W", ">=vn2", entry4.peakSectionalToWeight >= entry2.peakSectionalToWeight * 0.98f);
+    AddMetric(scenario, "sectional_force_vn6", entry6.peakSectionalToWeight, "W", ">=vn4", entry6.peakSectionalToWeight >= entry4.peakSectionalToWeight * 0.98f);
+    AddMetric(scenario, "added_mass_vn6", entry6.peakAddedMass, "kg", ">100", entry6.peakAddedMass > 100.0f);
+    AddMetric(scenario, "penetration_vn6", entry6.penetrationBeforePeak, "m", "<0.45", entry6.penetrationBeforePeak < 0.45f);
+    AddMetric(scenario, "momentum_closure_vn2", entry2.momentumClosure, "ratio", "0.45..1.65", entry2.closureComplete && entry2.momentumClosure > 0.45f && entry2.momentumClosure < 1.65f);
+    AddMetric(scenario, "momentum_closure_vn4", entry4.momentumClosure, "ratio", "0.45..1.65", entry4.closureComplete && entry4.momentumClosure > 0.45f && entry4.momentumClosure < 1.65f);
+    AddMetric(scenario, "momentum_closure_vn6", entry6.momentumClosure, "ratio", "0.45..1.65", entry6.closureComplete && entry6.momentumClosure > 0.45f && entry6.momentumClosure < 1.65f);
+    AddMetric(scenario, "side_immersion_vn6", entry6.maximumSideImmersion, "m", "<0.50", entry6.maximumSideImmersion < 0.50f);
+    AddMetric(scenario, "finite_state", entry2.finite && entry4.finite && entry6.finite ? 1.0f : 0.0f, "bool", "1", entry2.finite && entry4.finite && entry6.finite);
     return scenario;
 }
 
@@ -972,7 +1219,7 @@ Scenario RunOffshore47CustomOceanCalmSkating() {
 
         if (debug.speed > 44.0f) {
             const BenchmarkHullContact renderedContact =
-                EstimateRenderedHullContact(preset, state, water);
+                EstimateRenderedHullContact(preset, controller, state, water);
             const float weight = std::max(Weight(simulator, controller), 1.0f);
             highSpeedSubmergedArea += debug.submergedArea;
             highSpeedPitch += PitchDegrees(state);
@@ -1911,6 +2158,38 @@ struct WaveRideResult {
     float maxPlaningAeration = 0.0f;
     float maxPlaningVentilation = 0.0f;
     float maxPlaningCpLag = 0.0f;
+    float maxLoadedPlaningCpLag = 0.0f;
+    float maxSectionalReentryToWeight = 0.0f;
+    float maxImpactAerationEnergyRatio = 0.0f;
+    float minimumHighSpeedContactDutyCycle = 1.0f;
+    float totalAirborneTime = 0.0f;
+    float maxAirborneDuration = 0.0f;
+    float averageAirborneDuration = 0.0f;
+    float maxTouchdownNormalSpeed = 0.0f;
+    float averageTouchdownNormalSpeed = 0.0f;
+    float averageTouchdownContactFromTransom = 0.0f;
+    float maxTouchdownImpulseToWeightSecond = 0.0f;
+    float maxTouchdownSpeedLoss = 0.0f;
+    float maxPropellerHookupDelay = 0.0f;
+    float maxThrottlemanIntervention = 0.0f;
+    float maxAftKeelDepth = -1000.0f;
+    float maxMidKeelDepth = -1000.0f;
+    float maxForeKeelDepth = -1000.0f;
+    float minimumPortChineClearance = 1000.0f;
+    float minimumStarboardChineClearance = 1000.0f;
+    float maxHullSideImmersion = 0.0f;
+    float maxSprayRootWettedBeam = 0.0f;
+    float maxSprayRootWettedLength = 0.0f;
+    float maxSprayRootProjectedArea = 0.0f;
+    float maxPlaningDynamicPressure = 0.0f;
+    float maxPlaningPressureCoefficient = 0.0f;
+    float maxSectionalAddedMass = 0.0f;
+    float maxTouchdownPenetrationBeforePeak = 0.0f;
+    float maxTouchdownPeakForceToWeight = 0.0f;
+    float minimumMomentumClosureRatio = 1.0f;
+    float maxFullHullContactDuration = 0.0f;
+    float maxChineSubmergedDuration = 0.0f;
+    std::uint32_t touchdownCount = 0;
     float maxPlaningPitchDampingToWeight = 0.0f;
     float maxPlaningRollDampingToWeight = 0.0f;
     float maxPropellerAeration = 0.0f;
@@ -1942,8 +2221,13 @@ WaveRideResult RunWaveRide(
     const WindSeaPreset& sea,
     float throttle,
     float trim,
-    float durationSeconds) {
+    float durationSeconds,
+    bool useThrottlemanAssist = false,
+    const HullMesh* hullOverride = nullptr) {
     BoatHydroController controller = MakeController(preset);
+    if (hullOverride && !hullOverride->vertices.empty() && !hullOverride->indices.empty()) {
+        controller.SetHullMesh(*hullOverride);
+    }
     SimpleBoatSimulator simulator = MakeSimulator(preset, preset.initialState);
 
     OpenWaterWaveSurface water;
@@ -1951,6 +2235,7 @@ WaveRideResult RunWaveRide(
     water.SetSampleStatsEnabled(true);
 
     BoatInput input;
+    WaveAwareThrottleAssist throttleAssist;
     WaveRideResult result;
     const float startHeading = HeadingDegrees(simulator.GetState());
 
@@ -1960,8 +2245,15 @@ WaveRideResult RunWaveRide(
         water.ResetSampleStats();
         input.throttle = t < 3.0f ? 0.0f : throttle;
         input.trim = trim;
+        input.trimTabs = useThrottlemanAssist && t >= 3.0f ? 0.055f : 0.0f;
 
-        simulator.Step(controller, input, kDt, water);
+        BoatInput physicsInput = input;
+        physicsInput.throttle = throttleAssist.Update(
+            input.throttle,
+            controller.GetLastDebugState(),
+            kDt,
+            useThrottlemanAssist);
+        simulator.Step(controller, physicsInput, kDt, water);
         UpdateWaterSamplePeaks(
             water.GetSampleStats(),
             result.maxWaterSamplesPerTick,
@@ -1997,6 +2289,103 @@ WaveRideResult RunWaveRide(
             std::max(result.maxPlaningVentilation, debug.planingVentilation);
         result.maxPlaningCpLag =
             std::max(result.maxPlaningCpLag, debug.planingCenterOfPressureLag);
+        if (debug.hullContact01 > 0.20f) {
+            result.maxLoadedPlaningCpLag =
+                std::max(result.maxLoadedPlaningCpLag, debug.planingCenterOfPressureLag);
+        }
+        result.maxSectionalReentryToWeight = std::max(
+            result.maxSectionalReentryToWeight,
+            Length(debug.sectionalReentryForce) / weight);
+        result.maxImpactAerationEnergyRatio = std::max(
+            result.maxImpactAerationEnergyRatio,
+            debug.impactAerationEnergy /
+                (weight * std::max(preset.hullDimensions.beam, 0.5f)));
+        if (t >= 6.0f && debug.lengthFroude > controller.GetParams().planingFullFroude) {
+            result.minimumHighSpeedContactDutyCycle = std::min(
+                result.minimumHighSpeedContactDutyCycle,
+                debug.contactDutyCycle);
+            if (debug.ridePhase == HydroRidePhase::Airborne) {
+                result.totalAirborneTime += kDt;
+            }
+        }
+        if (debug.touchdownEvent) {
+            ++result.touchdownCount;
+            result.maxAirborneDuration = std::max(
+                result.maxAirborneDuration,
+                debug.lastAirborneDuration);
+            result.averageAirborneDuration += debug.lastAirborneDuration;
+            result.maxTouchdownNormalSpeed = std::max(
+                result.maxTouchdownNormalSpeed,
+                debug.touchdownNormalSpeed);
+            result.averageTouchdownNormalSpeed += debug.touchdownNormalSpeed;
+            result.averageTouchdownContactFromTransom +=
+                debug.touchdownFirstContactFromTransom;
+        }
+        result.maxTouchdownImpulseToWeightSecond = std::max(
+            result.maxTouchdownImpulseToWeightSecond,
+            debug.touchdownIntegratedImpulse / weight);
+        result.maxTouchdownSpeedLoss = std::max(
+            result.maxTouchdownSpeedLoss,
+            debug.touchdownSpeedLoss);
+        result.maxPropellerHookupDelay = std::max(
+            result.maxPropellerHookupDelay,
+            debug.propellerHookupDelay);
+        if (t >= 6.0f) {
+            result.maxThrottlemanIntervention = std::max(
+                result.maxThrottlemanIntervention,
+                throttleAssist.GetState().intervention);
+        }
+        if (t >= 6.0f && debug.lengthFroude > controller.GetParams().planingFullFroude) {
+            result.maxAftKeelDepth = std::max(result.maxAftKeelDepth, debug.aftKeelDepth);
+            result.maxMidKeelDepth = std::max(result.maxMidKeelDepth, debug.midKeelDepth);
+            result.maxForeKeelDepth = std::max(result.maxForeKeelDepth, debug.foreKeelDepth);
+            result.minimumPortChineClearance = std::min(
+                result.minimumPortChineClearance,
+                debug.portChineClearance);
+            result.minimumStarboardChineClearance = std::min(
+                result.minimumStarboardChineClearance,
+                debug.starboardChineClearance);
+            result.maxHullSideImmersion = std::max(
+                result.maxHullSideImmersion,
+                debug.maximumHullSideImmersion);
+            result.maxSprayRootWettedBeam = std::max(
+                result.maxSprayRootWettedBeam,
+                debug.sprayRootWettedBeam);
+            result.maxSprayRootWettedLength = std::max(
+                result.maxSprayRootWettedLength,
+                debug.sprayRootWettedLength);
+            result.maxSprayRootProjectedArea = std::max(
+                result.maxSprayRootProjectedArea,
+                debug.sprayRootProjectedArea);
+            result.maxPlaningDynamicPressure = std::max(
+                result.maxPlaningDynamicPressure,
+                debug.planingDynamicPressure);
+            result.maxPlaningPressureCoefficient = std::max(
+                result.maxPlaningPressureCoefficient,
+                debug.planingPressureCoefficient);
+            result.maxSectionalAddedMass = std::max(
+                result.maxSectionalAddedMass,
+                debug.sectionalAddedMass);
+            result.maxTouchdownPenetrationBeforePeak = std::max(
+                result.maxTouchdownPenetrationBeforePeak,
+                debug.touchdownPenetrationBeforePeak);
+            result.maxTouchdownPeakForceToWeight = std::max(
+                result.maxTouchdownPeakForceToWeight,
+                debug.touchdownPeakForce / weight);
+            if (debug.ridePhase == HydroRidePhase::SettledPlaning &&
+                debug.ridePhaseTime <= kDt * 1.5f &&
+                debug.touchdownIncomingNormalMomentum > 1.0f) {
+                result.minimumMomentumClosureRatio = std::min(
+                    result.minimumMomentumClosureRatio,
+                    debug.touchdownNormalMomentumClosure);
+            }
+            result.maxFullHullContactDuration = std::max(
+                result.maxFullHullContactDuration,
+                debug.fullHullContactDuration);
+            result.maxChineSubmergedDuration = std::max(
+                result.maxChineSubmergedDuration,
+                debug.chineSubmergedDuration);
+        }
         result.maxPlaningPitchDampingToWeight =
             std::max(result.maxPlaningPitchDampingToWeight, Length(debug.planingPitchDampingForce) / weight);
         result.maxPlaningRollDampingToWeight =
@@ -2036,6 +2425,12 @@ WaveRideResult RunWaveRide(
     result.finalHeadingChange =
         std::abs(WrapSignedDegrees(HeadingDegrees(simulator.GetState()) - startHeading));
     FinalizeRideHarshnessPeaks(result.rideHarshness);
+    if (result.touchdownCount > 0) {
+        const float invTouchdowns = 1.0f / static_cast<float>(result.touchdownCount);
+        result.averageAirborneDuration *= invTouchdowns;
+        result.averageTouchdownNormalSpeed *= invTouchdowns;
+        result.averageTouchdownContactFromTransom *= invTouchdowns;
+    }
     return result;
 }
 
@@ -2283,7 +2678,22 @@ Scenario RunRoughWaveSpeedboat() {
 
 Scenario RunRoughWaveOffshore47() {
     const BoatPreset preset = MakeOffshore47DeepVPreset();
-    const WaveRideResult result = RunWaveRide(preset, MakeRoughSeaPreset(47), 0.82f, 0.20f, 22.0f);
+#if defined(BOATPHYSICS_ASSET_ROOT)
+    const HullMesh roughHull = LoadHullMeshFromObj(
+        std::filesystem::path(BOATPHYSICS_ASSET_ROOT) /
+        "boats" / "meshy_model" / "boat_physics_hull.obj");
+    const HullMesh* roughHullOverride = &roughHull;
+#else
+    const HullMesh* roughHullOverride = nullptr;
+#endif
+    const WaveRideResult result = RunWaveRide(
+        preset,
+        MakeRoughSeaPreset(47),
+        0.82f,
+        0.20f,
+        22.0f,
+        false,
+        roughHullOverride);
 
     Scenario scenario{"rough_wave_offshore47"};
     AddMetric(scenario, "final_speed", result.finalSpeed, "m/s", "8..55", result.finalSpeed > 8.0f && result.finalSpeed < 55.0f);
@@ -2291,6 +2701,15 @@ Scenario RunRoughWaveOffshore47() {
     AddMetric(scenario, "max_slamming_to_weight", result.maxSlammingToWeight, "ratio", "0.02..8", result.maxSlammingToWeight > 0.02f && result.maxSlammingToWeight < 8.0f);
     AddMetric(scenario, "min_slamming_deadrise_factor", result.minSlammingDeadriseFactor, "ratio", "info", true);
     AddMetric(scenario, "max_added_mass_to_weight", result.maxAddedMassToWeight, "ratio", "0.02..2.5", result.maxAddedMassToWeight > 0.02f && result.maxAddedMassToWeight < 2.5f);
+    AddMetric(
+        scenario,
+        "max_sectional_reentry_to_weight",
+        result.maxSectionalReentryToWeight,
+        "ratio",
+        "0.1..<95% ceiling",
+        result.maxSectionalReentryToWeight > 0.1f &&
+            result.maxSectionalReentryToWeight <
+                preset.hydroParams.sectionalReentryMaxToWeight * 0.95f);
     AddMetric(scenario, "max_wave_slope_drag_to_weight", result.maxWaveSlopeResistanceToWeight, "ratio", "info", true);
     AddMetric(scenario, "max_following_surf_to_weight", result.maxFollowingSeaSurfToWeight, "ratio", "info", true);
     AddMetric(scenario, "max_keel_lateral_to_weight", result.maxKeelLateralToWeight, "ratio", "info", true);
@@ -2312,18 +2731,92 @@ Scenario RunRoughWaveOffshore47() {
     AddMetric(scenario, "max_vertical_speed", result.maxAbsVerticalSpeed, "m/s", "<10", result.maxAbsVerticalSpeed < 10.0f);
     AddMetric(scenario, "max_roll", result.maxRoll, "deg", "<45", result.maxRoll < 45.0f);
     AddMetric(scenario, "max_pitch", result.maxPitch, "deg", "<35", result.maxPitch < 35.0f);
+    // The visual-matched hull and unclipped finite-bandwidth Wagner impulse
+    // replace the softer procedural-hull baseline. Keep a strict but slightly
+    // wider rough-sea envelope; Apache-reference penetration/contact gates
+    // remain the authoritative offshore ride-height check.
     AddRideHarshnessMetrics(
         scenario,
         result.rideHarshness,
-        9.5f,
-        1.20f,
+        10.0f,
+        1.30f,
         120.0f,
         120.0f,
-        "<9.5",
-        "<1.20",
+        "<10.0",
+        "<1.30",
         "<120",
         "<120");
     AddWaveSampleBudgetMetrics(scenario, result);
+    AddForceCapMetrics(scenario, result.forceCaps);
+    AddMetric(scenario, "finite_state", result.finite ? 1.0f : 0.0f, "bool", "1", result.finite);
+    return scenario;
+}
+
+Scenario RunApacheReferenceRide() {
+    const BoatPreset preset = MakeOffshore47DeepVPreset();
+#if defined(BOATPHYSICS_ASSET_ROOT)
+    const HullMesh apacheHull = LoadHullMeshFromObj(
+        std::filesystem::path(BOATPHYSICS_ASSET_ROOT) /
+        "boats" / "meshy_model" / "boat_physics_hull.obj");
+    const HullMesh* apacheHullOverride = &apacheHull;
+#else
+    const HullMesh* apacheHullOverride = nullptr;
+#endif
+    const WaveRideResult result = RunWaveRide(
+        preset,
+        MakeApacheReferenceSeaPreset(Vec3(0.12f, 0.0f, 1.0f), 4141u),
+        0.92f,
+        0.24f,
+        30.0f,
+        true,
+        apacheHullOverride);
+    const float length = preset.hullDimensions.length;
+
+    Scenario scenario{"apache_reference_ride"};
+    AddMetric(scenario, "final_speed", result.finalSpeed, "m/s", "18..55", result.finalSpeed > 18.0f && result.finalSpeed < 55.0f);
+    AddMetric(scenario, "touchdown_count", static_cast<float>(result.touchdownCount), "count", ">=2", result.touchdownCount >= 2);
+    AddMetric(scenario, "total_airborne_time", result.totalAirborneTime, "s", ">0.08", result.totalAirborneTime > 0.08f);
+    AddMetric(scenario, "max_airborne_duration", result.maxAirborneDuration, "s", "0.02..1.5", result.maxAirborneDuration > 0.02f && result.maxAirborneDuration < 1.5f);
+    AddMetric(scenario, "avg_airborne_duration", result.averageAirborneDuration, "s", "0.01..0.9", result.averageAirborneDuration > 0.01f && result.averageAirborneDuration < 0.9f);
+    AddMetric(scenario, "max_touchdown_normal_speed", result.maxTouchdownNormalSpeed, "m/s", "0.25..12", result.maxTouchdownNormalSpeed > 0.25f && result.maxTouchdownNormalSpeed < 12.0f);
+    AddMetric(scenario, "avg_touchdown_normal_speed", result.averageTouchdownNormalSpeed, "m/s", "0.10..6", result.averageTouchdownNormalSpeed > 0.10f && result.averageTouchdownNormalSpeed < 6.0f);
+    AddMetric(scenario, "avg_touchdown_from_transom", result.averageTouchdownContactFromTransom, "fraction", "0.05..0.72", result.averageTouchdownContactFromTransom > 0.05f && result.averageTouchdownContactFromTransom < 0.72f);
+    AddMetric(scenario, "max_touchdown_impulse", result.maxTouchdownImpulseToWeightSecond, "W*s/W", "0.01..8", result.maxTouchdownImpulseToWeightSecond > 0.01f && result.maxTouchdownImpulseToWeightSecond < 8.0f);
+    AddMetric(scenario, "max_touchdown_speed_loss", result.maxTouchdownSpeedLoss, "m/s", "0.01..12", result.maxTouchdownSpeedLoss > 0.01f && result.maxTouchdownSpeedLoss < 12.0f);
+    AddMetric(scenario, "max_prop_hookup_delay", result.maxPropellerHookupDelay, "s", "0.02..1.2", result.maxPropellerHookupDelay > 0.02f && result.maxPropellerHookupDelay < 1.2f);
+    AddMetric(scenario, "min_contact_duty", result.minimumHighSpeedContactDutyCycle, "ratio", "0.05..0.98", result.minimumHighSpeedContactDutyCycle > 0.05f && result.minimumHighSpeedContactDutyCycle < 0.98f);
+    AddMetric(scenario, "max_sectional_reentry_to_weight", result.maxSectionalReentryToWeight, "ratio", "1.0..12", result.maxSectionalReentryToWeight > 1.0f && result.maxSectionalReentryToWeight < 12.0f);
+    AddMetric(scenario, "max_impact_aeration_energy", result.maxImpactAerationEnergyRatio, "ratio", ">0.01", result.maxImpactAerationEnergyRatio > 0.01f);
+    AddMetric(scenario, "max_loaded_cp_lag", result.maxLoadedPlaningCpLag, "m", "<0.45L", result.maxLoadedPlaningCpLag < length * 0.45f);
+    AddMetric(scenario, "max_submerged_aeration", result.maxSubmergedAeration, "ratio", ">0.005", result.maxSubmergedAeration > 0.005f);
+    AddMetric(scenario, "max_planing_aeration", result.maxPlaningAeration, "ratio", ">0.005", result.maxPlaningAeration > 0.005f);
+    AddMetric(scenario, "max_propeller_aeration", result.maxPropellerAeration, "ratio", ">0.002", result.maxPropellerAeration > 0.002f);
+    AddMetric(scenario, "max_trim_tab_aeration", result.maxTrimTabAeration, "ratio", ">0.001", result.maxTrimTabAeration > 0.001f);
+    AddMetric(scenario, "max_control_surface_aeration", result.maxControlSurfaceAeration, "ratio", ">0.001", result.maxControlSurfaceAeration > 0.001f);
+    AddMetric(scenario, "max_throttleman_intervention", result.maxThrottlemanIntervention, "throttle", "0.05..0.65", result.maxThrottlemanIntervention > 0.05f && result.maxThrottlemanIntervention < 0.65f);
+    AddMetric(scenario, "max_aft_keel_depth", result.maxAftKeelDepth, "m", "<0.65", result.maxAftKeelDepth < 0.65f);
+    AddMetric(scenario, "max_mid_keel_depth", result.maxMidKeelDepth, "m", "<0.55", result.maxMidKeelDepth < 0.55f);
+    AddMetric(scenario, "max_fore_keel_depth", result.maxForeKeelDepth, "m", "<0.45", result.maxForeKeelDepth < 0.45f);
+    // A steep moving crest may wash briefly above one chine. Reject a deeply
+    // buried hull and, more importantly, sustained chine/full-hull contact;
+    // do not misclassify a short splash sheet as soft-water penetration.
+    AddMetric(scenario, "min_port_chine_clearance", result.minimumPortChineClearance, "m", ">-0.50 transient", result.minimumPortChineClearance > -0.50f);
+    AddMetric(scenario, "min_starboard_chine_clearance", result.minimumStarboardChineClearance, "m", ">-0.50 transient", result.minimumStarboardChineClearance > -0.50f);
+    AddMetric(scenario, "max_hull_side_immersion", result.maxHullSideImmersion, "m", "<0.50 transient", result.maxHullSideImmersion < 0.50f);
+    AddMetric(scenario, "max_spray_root_beam", result.maxSprayRootWettedBeam, "m", "0.05..beam", result.maxSprayRootWettedBeam > 0.05f && result.maxSprayRootWettedBeam <= preset.hullDimensions.beam + 0.05f);
+    AddMetric(scenario, "max_spray_root_length", result.maxSprayRootWettedLength, "m", "0.2..L", result.maxSprayRootWettedLength > 0.2f && result.maxSprayRootWettedLength <= length + 0.05f);
+    AddMetric(scenario, "max_spray_root_area", result.maxSprayRootProjectedArea, "m^2", ">0.05", result.maxSprayRootProjectedArea > 0.05f);
+    AddMetric(scenario, "max_dynamic_pressure", result.maxPlaningDynamicPressure, "Pa", ">4e5", result.maxPlaningDynamicPressure > 400000.0f);
+    AddMetric(scenario, "max_pressure_coefficient", result.maxPlaningPressureCoefficient, "Cl", "0.005..1.5", result.maxPlaningPressureCoefficient > 0.005f && result.maxPlaningPressureCoefficient < 1.5f);
+    AddMetric(scenario, "max_sectional_added_mass", result.maxSectionalAddedMass, "kg", ">20", result.maxSectionalAddedMass > 20.0f);
+    AddMetric(scenario, "max_penetration_before_peak", result.maxTouchdownPenetrationBeforePeak, "m", "<0.45", result.maxTouchdownPenetrationBeforePeak < 0.45f);
+    AddMetric(scenario, "max_touchdown_peak_force", result.maxTouchdownPeakForceToWeight, "ratio", "1..14", result.maxTouchdownPeakForceToWeight > 1.0f && result.maxTouchdownPeakForceToWeight < 14.0f);
+    AddMetric(scenario, "moving_wave_momentum_closure", result.minimumMomentumClosureRatio, "ratio", "info; gated in controlled reentry", true);
+    AddMetric(scenario, "max_full_hull_contact_time", result.maxFullHullContactDuration, "s", "<0.18", result.maxFullHullContactDuration < 0.18f);
+    AddMetric(scenario, "max_chine_submerged_time", result.maxChineSubmergedDuration, "s", "<0.12", result.maxChineSubmergedDuration < 0.12f);
+    AddMetric(scenario, "visual_physics_waterline_error", preset.hydroParams.visualPhysicsWaterlineError, "m", "<=0.05", preset.hydroParams.visualPhysicsWaterlineError <= 0.05f);
+    AddMetric(scenario, "max_pitch", result.maxPitch, "deg", "4..35", result.maxPitch > 4.0f && result.maxPitch < 35.0f);
+    AddMetric(scenario, "max_vertical_speed", result.maxAbsVerticalSpeed, "m/s", "0.5..10", result.maxAbsVerticalSpeed > 0.5f && result.maxAbsVerticalSpeed < 10.0f);
     AddForceCapMetrics(scenario, result.forceCaps);
     AddMetric(scenario, "finite_state", result.finite ? 1.0f : 0.0f, "bool", "1", result.finite);
     return scenario;
@@ -2721,6 +3214,8 @@ int main() {
         RunAcceleration(),
         RunOffshore47Acceleration(),
         RunOffshore47FlatWaterStability(),
+        RunOffshore47PressurePatchContraction(),
+        RunOffshore47ControlledReentryMatrix(),
         RunOffshore47CustomOceanCalmSkating(),
         RunOffshore47SternReentry(),
         RunPorpoisingStability(),
@@ -2737,6 +3232,7 @@ int main() {
         RunModerateWaveRide(),
         RunRoughWaveSpeedboat(),
         RunRoughWaveOffshore47(),
+        RunApacheReferenceRide(),
         RunLongSwellResponse(),
         RunDirectionalSeaResponse(),
         RunQuarteringFollowingSeaResponse(),

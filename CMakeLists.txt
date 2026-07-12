@@ -20,6 +20,7 @@ add_library(BoatPhysics STATIC
     src/SimpleBoatSimulator.cpp
     src/WakeVisual.cpp
     src/WaterVisualShading.cpp
+    src/WaveAwareThrottleAssist.cpp
     src/WaveWorksInterop.cpp
 )
 
@@ -94,6 +95,10 @@ add_executable(BoatHandlingBenchmark
 )
 
 target_link_libraries(BoatHandlingBenchmark PRIVATE BoatPhysics)
+target_compile_definitions(BoatHandlingBenchmark
+    PRIVATE
+        BOATPHYSICS_ASSET_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+)
 
 add_executable(BoatVisualReplayExporter
     samples/BoatVisualReplayExporter.cpp

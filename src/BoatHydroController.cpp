@@ -1,4 +1,5 @@
 #include "BoatPhysics/BoatHydroController.h"
+#include "BoatPhysics/BoatHullFactory.h"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +32,8 @@ struct PlaningAccumulator {
     float projectedArea = 0.0f;
     float aftArea = 0.0f;
     float aftProjectedArea = 0.0f;
+    float midProjectedArea = 0.0f;
+    float foreProjectedArea = 0.0f;
     float minLocalX = std::numeric_limits<float>::max();
     float maxLocalX = -std::numeric_limits<float>::max();
     float minLocalZ = std::numeric_limits<float>::max();
@@ -80,6 +83,87 @@ struct WaveFootprintEstimate {
     float portHeight = 0.0f;
     float forwardSlope = 0.0f;
     float lateralSlope = 0.0f;
+};
+
+struct SectionalEntryCandidate {
+    Vec3 forceDirection = Vec3::Up();
+    Vec3 applicationPoint = Vec3::Zero();
+    float rawMagnitude = 0.0f;
+    float addedMass = 0.0f;
+};
+
+struct SprayRootAccumulator {
+    float surfaceArea = 0.0f;
+    float projectedArea = 0.0f;
+    float aftProjectedArea = 0.0f;
+    float midProjectedArea = 0.0f;
+    float foreProjectedArea = 0.0f;
+    float minLocalX = std::numeric_limits<float>::max();
+    float maxLocalX = -std::numeric_limits<float>::max();
+    float minLocalZ = std::numeric_limits<float>::max();
+    float maxLocalZ = -std::numeric_limits<float>::max();
+    float maxWettedBeam = 0.0f;
+    float wettedLength = 0.0f;
+    Vec3 weightedLocalCentroid = Vec3::Zero();
+    Vec3 weightedWorldNormal = Vec3::Zero();
+    Vec3 weightedWaterNormal = Vec3::Zero();
+    Vec3 weightedWaterVelocity = Vec3::Zero();
+    Vec3 aftWeightedLocalCentroid = Vec3::Zero();
+    Vec3 aftWeightedWaterNormal = Vec3::Zero();
+    float weightedAeration = 0.0f;
+};
+
+class ImpactAeratedWaterSurface final : public IWaterSurface {
+public:
+    ImpactAeratedWaterSurface(
+        const IWaterSurface& base,
+        const Vec3& center,
+        float radius,
+        float intensity,
+        float depthScale)
+        : base_(base),
+          center_(center),
+          radius_(std::max(radius, 0.01f)),
+          intensity_(Saturate(intensity)),
+          depthScale_(std::max(depthScale, 0.01f)) {}
+
+    WaterSample Sample(const Vec3& worldPosition) const override {
+        return AddImpactAeration(base_.Sample(worldPosition), worldPosition);
+    }
+
+    WaterSample SampleFiltered(
+        const Vec3& worldPosition,
+        float minWavelengthMeters) const override {
+        return AddImpactAeration(
+            base_.SampleFiltered(worldPosition, minWavelengthMeters),
+            worldPosition);
+    }
+
+private:
+    WaterSample AddImpactAeration(WaterSample sample, const Vec3& worldPosition) const {
+        if (intensity_ <= 0.0f) {
+            return sample;
+        }
+        const Vec3 horizontalOffset =
+            ProjectOnPlane(worldPosition - center_, Vec3::Up());
+        const float radial01 = LengthSquared(horizontalOffset) / (radius_ * radius_);
+        const float radialFalloff = std::exp(-1.8f * radial01);
+        const float depthBelowSurface = std::max(sample.height - worldPosition.y, 0.0f);
+        const float heightAboveSurface = std::max(worldPosition.y - sample.height, 0.0f);
+        const float verticalFalloff =
+            std::exp(-depthBelowSurface / (radius_ * depthScale_)) *
+            std::exp(-heightAboveSurface / (radius_ * 0.22f));
+        sample.aeration = std::max(
+            Saturate(sample.aeration),
+            Saturate(intensity_ * radialFalloff * verticalFalloff));
+        return sample;
+    }
+
+    const IWaterSurface& base_;
+    Vec3 center_ = Vec3::Zero();
+    float radius_ = 0.01f;
+    float intensity_ = 0.0f;
+    float depthScale_ = 0.45f;
 };
 
 Vec3 ClampMagnitude(const Vec3& value, float maxMagnitude) {
@@ -960,6 +1044,20 @@ float ApproachExponential(float current, float target, float response, float dt)
 
 } // namespace
 
+const char* HydroRidePhaseName(HydroRidePhase phase) {
+    switch (phase) {
+    case HydroRidePhase::Displacement: return "displacement";
+    case HydroRidePhase::SupportedPlaning: return "supported";
+    case HydroRidePhase::Unloading: return "unloading";
+    case HydroRidePhase::Airborne: return "airborne";
+    case HydroRidePhase::Touchdown: return "touchdown";
+    case HydroRidePhase::ProgressiveWetting: return "wetting";
+    case HydroRidePhase::PropellerRehook: return "rehook";
+    case HydroRidePhase::SettledPlaning: return "settled";
+    }
+    return "unknown";
+}
+
 BoatHydroController::BoatHydroController(const BoatHydroParams& params)
     : params_(params),
       engineRpm_(params.engineIdleRpm) {}
@@ -977,10 +1075,53 @@ void BoatHydroController::ResetDynamicState() {
     planingVentilation_ = 0.0f;
     planingCenterOfPressureLocalState_ = Vec3::Zero();
     planingCenterOfPressureStateValid_ = false;
+    ridePhase_ = HydroRidePhase::Displacement;
+    ridePhaseTime_ = 0.0f;
+    airborneDuration_ = 0.0f;
+    lastAirborneDuration_ = 0.0f;
+    contactDutyCycle_ = 1.0f;
+    touchdownCount_ = 0;
+    touchdownPitchDegrees_ = 0.0f;
+    touchdownRollDegrees_ = 0.0f;
+    touchdownNormalSpeed_ = 0.0f;
+    touchdownFirstContactFromTransom_ = 0.0f;
+    touchdownIntegratedImpulse_ = 0.0f;
+    lastTouchdownIntegratedImpulse_ = 0.0f;
+    touchdownSpeedLoss_ = 0.0f;
+    lastTouchdownSpeedLoss_ = 0.0f;
+    takeoffForwardSpeed_ = 0.0f;
+    timeSinceTouchdown_ = 0.0f;
+    lastPropellerHookupDelay_ = 0.0f;
+    impactAerationEnergy_ = 0.0f;
+    impactAerationCenterWorld_ = Vec3::Zero();
+    impactAerationAdvectionVelocity_ = Vec3::Zero();
+    impactAerationFeedback_ = 0.0f;
+    impactAerationRadius_ = 0.0f;
+    previousPlaningProjectedArea_ = 0.0f;
+    previousHullContact01_ = 1.0f;
+    previousPlaningAreaValid_ = false;
+    touchdownInitialKeelDepth_ = 0.0f;
+    touchdownPeakForce_ = 0.0f;
+    touchdownPenetrationBeforePeak_ = 0.0f;
+    touchdownIncomingNormalMomentum_ = 0.0f;
+    touchdownOutgoingNormalMomentum_ = 0.0f;
+    touchdownNetNormalImpulse_ = 0.0f;
+    touchdownMomentumClosureComplete_ = false;
+    touchdownMomentumAuditActive_ = false;
+    touchdownMomentumAuditTime_ = 0.0f;
+    touchdownContactNormalWorld_ = Vec3::Up();
+    touchdownContactLocal_ = Vec3::Zero();
+    fullHullContactDuration_ = 0.0f;
+    chineSubmergedDuration_ = 0.0f;
     std::fill(previousAddedMassNormalVelocity_.begin(), previousAddedMassNormalVelocity_.end(), 0.0f);
     std::fill(previousAddedMassValid_.begin(), previousAddedMassValid_.end(), std::uint8_t{0});
     std::fill(previousSlammingWetness_.begin(), previousSlammingWetness_.end(), 0.0f);
     std::fill(previousSlammingWetnessValid_.begin(), previousSlammingWetnessValid_.end(), std::uint8_t{0});
+    std::fill(previousSectionEntryMomentum_.begin(), previousSectionEntryMomentum_.end(), 0.0f);
+    std::fill(previousSectionContactValid_.begin(), previousSectionContactValid_.end(), std::uint8_t{0});
+    std::fill(sectionEntryForceState_.begin(), sectionEntryForceState_.end(), 0.0f);
+    std::fill(sectionPortSprayRootWidth_.begin(), sectionPortSprayRootWidth_.end(), 0.0f);
+    std::fill(sectionStarboardSprayRootWidth_.begin(), sectionStarboardSprayRootWidth_.end(), 0.0f);
     controlSurfaceVentilationState_.assign(params_.controlSurfaces.size(), 0.0f);
 }
 
@@ -1024,8 +1165,32 @@ void BoatHydroController::SetHullMesh(const HullMesh& simplifiedHullMesh) {
     previousAddedMassValid_.assign(triangles_.size(), std::uint8_t{0});
     previousSlammingWetness_.assign(triangles_.size(), 0.0f);
     previousSlammingWetnessValid_.assign(triangles_.size(), std::uint8_t{0});
+    planingHullSections_ = ExtractPlaningHullSections(simplifiedHullMesh);
+    previousSectionEntryMomentum_.assign(planingHullSections_.size(), 0.0f);
+    previousSectionContactValid_.assign(planingHullSections_.size(), std::uint8_t{0});
+    sectionEntryForceState_.assign(planingHullSections_.size(), 0.0f);
+    sectionPortSprayRootWidth_.assign(planingHullSections_.size(), 0.0f);
+    sectionStarboardSprayRootWidth_.assign(planingHullSections_.size(), 0.0f);
     planingCenterOfPressureLocalState_ = Vec3::Zero();
     planingCenterOfPressureStateValid_ = false;
+    ridePhase_ = HydroRidePhase::Displacement;
+    ridePhaseTime_ = 0.0f;
+    airborneDuration_ = 0.0f;
+    impactAerationCenterWorld_ = Vec3::Zero();
+    impactAerationAdvectionVelocity_ = Vec3::Zero();
+    impactAerationFeedback_ = 0.0f;
+    impactAerationRadius_ = 0.0f;
+    previousPlaningProjectedArea_ = 0.0f;
+    previousHullContact01_ = 1.0f;
+    previousPlaningAreaValid_ = false;
+    touchdownInitialKeelDepth_ = 0.0f;
+    touchdownPeakForce_ = 0.0f;
+    touchdownPenetrationBeforePeak_ = 0.0f;
+    touchdownIncomingNormalMomentum_ = 0.0f;
+    touchdownOutgoingNormalMomentum_ = 0.0f;
+    touchdownNetNormalImpulse_ = 0.0f;
+    fullHullContactDuration_ = 0.0f;
+    chineSubmergedDuration_ = 0.0f;
 }
 
 ForceTorque BoatHydroController::ComputeForces(
@@ -1038,7 +1203,25 @@ ForceTorque BoatHydroController::ComputeForces(
     lastDebug_.sourceTriangleCount = triangles_.size();
 
     const float safeDt = fixedDt > 1.0e-5f ? fixedDt : 1.0f / 60.0f;
+    impactAerationCenterWorld_ += impactAerationAdvectionVelocity_ * safeDt;
+    impactAerationFeedback_ *= std::exp(
+        -safeDt / std::max(params_.impactAerationLifetimeSeconds, 0.05f));
+    if (impactAerationFeedback_ < 1.0e-4f) {
+        impactAerationFeedback_ = 0.0f;
+    }
+    const ImpactAeratedWaterSurface coupledWater(
+        water,
+        impactAerationCenterWorld_,
+        std::max(impactAerationRadius_, 0.01f),
+        impactAerationFeedback_,
+        std::max(params_.impactAerationDepthScale, 0.01f));
     const auto sampleHydroWater = [&](const Vec3& point) {
+        return coupledWater.SampleFiltered(point, params_.physicsMinWavelength);
+    };
+    // The advancing spray root meets undisturbed water. Impact-generated
+    // aeration is deliberately excluded here and remains available to the
+    // already-wet hull, appendages, and propeller through sampleHydroWater.
+    const auto sampleLeadingEdgeWater = [&](const Vec3& point) {
         return water.SampleFiltered(point, params_.physicsMinWavelength);
     };
     const Vec3 centerOfMassWorld = body.CenterOfMassWorld();
@@ -1054,7 +1237,7 @@ ForceTorque BoatHydroController::ComputeForces(
     const float probeLength = std::max(params_.waterlineLength, 0.01f);
     const float probeBeam = std::max(params_.beam, 0.01f);
     const WaveFootprintEstimate footprint = EstimateWaveFootprint(
-        water,
+        coupledWater,
         body.position,
         horizontalForward,
         horizontalRight,
@@ -1325,31 +1508,6 @@ ForceTorque BoatHydroController::ComputeForces(
                     params_.slammingStrength *
                     slammingDeadriseFactor;
 
-                if (source.isPlaningSurface) {
-                    const float forwardEntrySpeed =
-                        std::max(Dot(relativeVelocity, horizontalForward), 0.0f);
-                    const float highSpeedSlamBlend =
-                        SmoothStep(18.0f, 36.0f, forwardEntrySpeed);
-                    const float bottomSupport =
-                        std::max(Dot(-outwardNormal, waterNormal), 0.0f);
-                    const float entryAngle =
-                        std::atan2(entrySpeed, std::max(forwardEntrySpeed, 0.5f));
-                    const float entryAngleBlend =
-                        SmoothStep(Radians(0.45f), Radians(3.5f), entryAngle);
-                    const float dynamicPressure =
-                        0.5f * localWaterDensity * forwardEntrySpeed * forwardEntrySpeed;
-                    const float hardWaterMagnitude =
-                        dynamicPressure *
-                        area *
-                        bottomSupport *
-                        highSpeedSlamBlend *
-                        entryAngleBlend *
-                        params_.slammingStrength *
-                        slammingDeadriseFactor *
-                        0.055f;
-                    slammingMagnitude = std::max(slammingMagnitude, hardWaterMagnitude);
-                }
-
                 const Vec3 slamming = waterNormal * slammingMagnitude;
                 if (slammingDeadriseFactor > 0.0f &&
                     slammingCandidateCount < slammingCandidates.size()) {
@@ -1372,11 +1530,21 @@ ForceTorque BoatHydroController::ComputeForces(
                         localCentroid.z);
                 const float aftAreaWeight = area * Saturate(aftContactBlend);
                 const float aftProjectedAreaWeight = aftAreaWeight * bottomSupport;
+                const float fromTransom = Saturate(
+                    localCentroid.z / std::max(params_.waterlineLength, 0.01f) + 0.5f);
+                const float projectedAreaWeight = area * bottomSupport;
 
                 planing.area += area;
                 planing.projectedArea += area * bottomSupport;
                 planing.aftArea += aftAreaWeight;
                 planing.aftProjectedArea += aftProjectedAreaWeight;
+                if (fromTransom < 0.34f) {
+                    planing.aftProjectedArea += projectedAreaWeight * (1.0f - Saturate(aftContactBlend));
+                } else if (fromTransom < 0.68f) {
+                    planing.midProjectedArea += projectedAreaWeight;
+                } else {
+                    planing.foreProjectedArea += projectedAreaWeight;
+                }
                 planing.minLocalX = std::min(planing.minLocalX, std::min(localA.x, std::min(localB.x, localC.x)));
                 planing.maxLocalX = std::max(planing.maxLocalX, std::max(localA.x, std::max(localB.x, localC.x)));
                 planing.minLocalZ = std::min(planing.minLocalZ, std::min(localA.z, std::min(localB.z, localC.z)));
@@ -1473,6 +1641,351 @@ ForceTorque BoatHydroController::ComputeForces(
         }
     }
 
+    SprayRootAccumulator sprayRoot;
+    std::vector<SectionalEntryCandidate> sectionalCandidates;
+    sectionalCandidates.reserve(planingHullSections_.size());
+    float rawSectionalMagnitude = 0.0f;
+    float totalSectionalAddedMass = 0.0f;
+    float aftKeelDepth = -1000.0f;
+    float midKeelDepth = -1000.0f;
+    float foreKeelDepth = -1000.0f;
+    float minimumPortChineClearance = 1000.0f;
+    float minimumStarboardChineClearance = 1000.0f;
+
+    const bool useSprayRootContact =
+        params_.sprayRootPlaningEnabled &&
+        planingHullSections_.size() >= 4 &&
+        params_.waterlineLength > 0.0f &&
+        params_.gravity > 0.0f;
+    const float earlyLengthFroude =
+        params_.waterlineLength > 0.0f && params_.gravity > 0.0f
+            ? earlyForwardSpeed / std::sqrt(params_.gravity * params_.waterlineLength)
+            : 0.0f;
+
+    if (useSprayRootContact) {
+        const float minSectionZ = planingHullSections_.front().localZ;
+        const float maxSectionZ = planingHullSections_.back().localZ;
+        const float sectionRange = std::max(maxSectionZ - minSectionZ, 0.01f);
+
+        for (std::size_t i = 0; i < planingHullSections_.size(); ++i) {
+            const PlaningHullSectionGeometry& section = planingHullSections_[i];
+            const float previousZ = i > 0
+                ? planingHullSections_[i - 1].localZ
+                : section.localZ;
+            const float nextZ = i + 1 < planingHullSections_.size()
+                ? planingHullSections_[i + 1].localZ
+                : section.localZ;
+            const float stripStart = i > 0 ? 0.5f * (previousZ + section.localZ) : section.localZ;
+            const float stripEnd = i + 1 < planingHullSections_.size()
+                ? 0.5f * (section.localZ + nextZ)
+                : section.localZ;
+            const float stripLength = std::max(stripEnd - stripStart, 0.0f);
+            if (stripLength <= 1.0e-4f) {
+                continue;
+            }
+
+            const Vec3 keelWorld = TransformPoint(body, section.keelLocal);
+            const Vec3 portChineWorld = TransformPoint(body, section.portChineLocal);
+            const Vec3 starboardChineWorld = TransformPoint(body, section.starboardChineLocal);
+            const WaterSample keelWater = sampleLeadingEdgeWater(keelWorld);
+            const WaterSample portWater = sampleLeadingEdgeWater(portChineWorld);
+            const WaterSample starboardWater = sampleLeadingEdgeWater(starboardChineWorld);
+            const float keelDepth = keelWater.height - keelWorld.y;
+            const float portDepth = portWater.height - portChineWorld.y;
+            const float starboardDepth = starboardWater.height - starboardChineWorld.y;
+            const float portClearance = -portDepth;
+            const float starboardClearance = -starboardDepth;
+            minimumPortChineClearance = std::min(minimumPortChineClearance, portClearance);
+            minimumStarboardChineClearance =
+                std::min(minimumStarboardChineClearance, starboardClearance);
+
+            const float longitudinalFraction =
+                Saturate((section.localZ - minSectionZ) / sectionRange);
+            if (longitudinalFraction < 0.34f) {
+                aftKeelDepth = std::max(aftKeelDepth, keelDepth);
+            } else if (longitudinalFraction < 0.67f) {
+                midKeelDepth = std::max(midKeelDepth, keelDepth);
+            } else {
+                foreKeelDepth = std::max(foreKeelDepth, keelDepth);
+            }
+
+            const float contactSkin = std::max(params_.sprayRootPreContactDepth, 0.0f);
+            const auto wetFraction = [&](float chineDepth) {
+                const float shiftedKeelDepth = keelDepth + contactSkin;
+                const float shiftedChineDepth = chineDepth + contactSkin;
+                if (shiftedKeelDepth <= 0.0f) {
+                    return 0.0f;
+                }
+                const float depthDrop = shiftedKeelDepth - shiftedChineDepth;
+                if (depthDrop <= 1.0e-5f) {
+                    return shiftedChineDepth >= 0.0f ? 1.0f : 0.0f;
+                }
+                return Saturate(shiftedKeelDepth / depthDrop);
+            };
+            float portFraction = wetFraction(portDepth);
+            float starboardFraction = wetFraction(starboardDepth);
+            const float expansion = std::max(params_.wagnerSprayRootExpansion, 1.0f);
+            if (portFraction <= 0.0f && starboardFraction <= 0.0f) {
+                if (i < previousSectionEntryMomentum_.size()) {
+                    previousSectionEntryMomentum_[i] = 0.0f;
+                    previousSectionContactValid_[i] = std::uint8_t{0};
+                    sectionEntryForceState_[i] = 0.0f;
+                    sectionPortSprayRootWidth_[i] = 0.0f;
+                    sectionStarboardSprayRootWidth_[i] = 0.0f;
+                }
+                continue;
+            }
+
+            const Vec3 previousKeel = i > 0
+                ? planingHullSections_[i - 1].keelLocal
+                : section.keelLocal;
+            const Vec3 nextKeel = i + 1 < planingHullSections_.size()
+                ? planingHullSections_[i + 1].keelLocal
+                : section.keelLocal;
+            const Vec3 longitudinalTangent =
+                NormalizeOr(nextKeel - previousKeel, Vec3::Forward());
+            const Vec3 portInwardLocal = NormalizeOr(
+                Cross(longitudinalTangent, section.keelLocal - section.portChineLocal),
+                Vec3::Up());
+            const Vec3 starboardInwardLocal = NormalizeOr(
+                Cross(longitudinalTangent, section.starboardChineLocal - section.keelLocal),
+                Vec3::Up());
+            const Vec3 preliminaryInwardLocal = NormalizeOr(
+                portInwardLocal + starboardInwardLocal,
+                Vec3::Up());
+            const Vec3 preliminaryInwardWorld =
+                NormalizeOr(TransformDirection(body, preliminaryInwardLocal), Vec3::Up());
+            const Vec3 keelRelativeVelocity =
+                PointVelocity(body, keelWorld, centerOfMassWorld) - keelWater.velocity;
+            const float preliminaryEntrySpeed =
+                std::max(-Dot(keelRelativeVelocity, preliminaryInwardWorld), 0.0f);
+
+            const float fullPortWidth =
+                std::abs(section.portChineLocal.x - section.keelLocal.x);
+            const float fullStarboardWidth =
+                std::abs(section.starboardChineLocal.x - section.keelLocal.x);
+            const float targetPortWidth =
+                fullPortWidth * Saturate(portFraction * expansion);
+            const float targetStarboardWidth =
+                fullStarboardWidth * Saturate(starboardFraction * expansion);
+            const float portTanBeta =
+                std::max(
+                    (section.portChineLocal.y - section.keelLocal.y) /
+                        std::max(fullPortWidth, 0.01f),
+                    0.04f);
+            const float starboardTanBeta =
+                std::max(
+                    (section.starboardChineLocal.y - section.keelLocal.y) /
+                        std::max(fullStarboardWidth, 0.01f),
+                    0.04f);
+            const float portGrowth =
+                Pi * preliminaryEntrySpeed / (2.0f * portTanBeta) * safeDt;
+            const float starboardGrowth =
+                Pi * preliminaryEntrySpeed / (2.0f * starboardTanBeta) * safeDt;
+            if (i < sectionPortSprayRootWidth_.size()) {
+                float& portWidthState = sectionPortSprayRootWidth_[i];
+                float& starboardWidthState = sectionStarboardSprayRootWidth_[i];
+                portWidthState = targetPortWidth > portWidthState
+                    ? std::min(targetPortWidth, portWidthState + portGrowth)
+                    : targetPortWidth;
+                starboardWidthState = targetStarboardWidth > starboardWidthState
+                    ? std::min(targetStarboardWidth, starboardWidthState + starboardGrowth)
+                    : targetStarboardWidth;
+                portFraction = fullPortWidth > 1.0e-5f
+                    ? Saturate(portWidthState / fullPortWidth)
+                    : 0.0f;
+                starboardFraction = fullStarboardWidth > 1.0e-5f
+                    ? Saturate(starboardWidthState / fullStarboardWidth)
+                    : 0.0f;
+            } else {
+                portFraction = Saturate(portFraction * expansion);
+                starboardFraction = Saturate(starboardFraction * expansion);
+            }
+
+            const Vec3 portRootLocal =
+                section.keelLocal + (section.portChineLocal - section.keelLocal) * portFraction;
+            const Vec3 starboardRootLocal =
+                section.keelLocal +
+                (section.starboardChineLocal - section.keelLocal) * starboardFraction;
+            const float portProjectedWidth = std::abs(portRootLocal.x - section.keelLocal.x);
+            const float starboardProjectedWidth =
+                std::abs(starboardRootLocal.x - section.keelLocal.x);
+            const float portSurfaceWidth = Length(portRootLocal - section.keelLocal);
+            const float starboardSurfaceWidth = Length(starboardRootLocal - section.keelLocal);
+            const float totalSurfaceWidth = portSurfaceWidth + starboardSurfaceWidth;
+            const float totalProjectedWidth = portProjectedWidth + starboardProjectedWidth;
+            if (totalSurfaceWidth <= 1.0e-5f || totalProjectedWidth <= 1.0e-5f) {
+                continue;
+            }
+
+            const Vec3 portCenterLocal = (section.keelLocal + portRootLocal) * 0.5f;
+            const Vec3 starboardCenterLocal = (section.keelLocal + starboardRootLocal) * 0.5f;
+            const Vec3 contactLocal =
+                (portCenterLocal * portSurfaceWidth +
+                 starboardCenterLocal * starboardSurfaceWidth) /
+                totalSurfaceWidth;
+            const Vec3 contactWorld = TransformPoint(body, contactLocal);
+            const WaterSample contactWater = sampleLeadingEdgeWater(contactWorld);
+
+            const Vec3 inwardLocal = NormalizeOr(
+                portInwardLocal * portSurfaceWidth +
+                    starboardInwardLocal * starboardSurfaceWidth,
+                Vec3::Up());
+            const Vec3 inwardWorld = NormalizeOr(TransformDirection(body, inwardLocal), Vec3::Up());
+            const Vec3 waterNormal = NormalizeOr(contactWater.normal, Vec3::Up());
+            const Vec3 relativeVelocity =
+                PointVelocity(body, contactWorld, centerOfMassWorld) - contactWater.velocity;
+            const float normalEntrySpeed = std::max(-Dot(relativeVelocity, inwardWorld), 0.0f);
+            const float surfaceArea = totalSurfaceWidth * stripLength;
+            const float projectedArea = totalProjectedWidth * stripLength;
+
+            sprayRoot.surfaceArea += surfaceArea;
+            sprayRoot.projectedArea += projectedArea;
+            sprayRoot.weightedLocalCentroid += contactLocal * surfaceArea;
+            sprayRoot.weightedWorldNormal += -inwardWorld * surfaceArea;
+            sprayRoot.weightedWaterNormal += waterNormal * surfaceArea;
+            sprayRoot.weightedWaterVelocity += contactWater.velocity * surfaceArea;
+            sprayRoot.weightedAeration += Saturate(contactWater.aeration) * surfaceArea;
+            sprayRoot.minLocalX = std::min(
+                sprayRoot.minLocalX,
+                std::min(portRootLocal.x, starboardRootLocal.x));
+            sprayRoot.maxLocalX = std::max(
+                sprayRoot.maxLocalX,
+                std::max(portRootLocal.x, starboardRootLocal.x));
+            sprayRoot.minLocalZ = std::min(sprayRoot.minLocalZ, section.localZ);
+            sprayRoot.maxLocalZ = std::max(sprayRoot.maxLocalZ, section.localZ);
+            sprayRoot.maxWettedBeam = std::max(sprayRoot.maxWettedBeam, totalProjectedWidth);
+            sprayRoot.wettedLength += stripLength;
+            if (longitudinalFraction < 0.34f) {
+                sprayRoot.aftProjectedArea += projectedArea;
+                sprayRoot.aftWeightedLocalCentroid += contactLocal * projectedArea;
+                sprayRoot.aftWeightedWaterNormal += waterNormal * projectedArea;
+            } else if (longitudinalFraction < 0.67f) {
+                sprayRoot.midProjectedArea += projectedArea;
+            } else {
+                sprayRoot.foreProjectedArea += projectedArea;
+            }
+
+            const float localDensity = EffectiveWaterDensity(params_, contactWater.aeration);
+            const float addedMass =
+                Pi * 0.25f * localDensity *
+                (portProjectedWidth * portProjectedWidth +
+                 starboardProjectedWidth * starboardProjectedWidth) *
+                stripLength;
+            const float entryMomentum = addedMass * normalEntrySpeed;
+            totalSectionalAddedMass += addedMass;
+            if (i < previousSectionEntryMomentum_.size()) {
+                const float previousMomentum =
+                    previousSectionContactValid_[i] != 0
+                        ? previousSectionEntryMomentum_[i]
+                        : 0.0f;
+                const float momentumGrowth = std::max(entryMomentum - previousMomentum, 0.0f);
+                float rawMagnitude = 0.0f;
+                if (earlyLengthFroude >= std::max(params_.sprayRootMinimumFroude, 0.0f) &&
+                    normalEntrySpeed > 0.02f &&
+                    momentumGrowth > 0.0f &&
+                    params_.sectionalReentryAddedMassScale > 0.0f) {
+                    rawMagnitude =
+                        momentumGrowth / safeDt * params_.sectionalReentryAddedMassScale;
+                }
+                float appliedMagnitude = rawMagnitude;
+                if (i < sectionEntryForceState_.size()) {
+                    float& forceState = sectionEntryForceState_[i];
+                    if (params_.sectionalReentryForceResponse > 0.0f) {
+                        forceState = ApproachExponential(
+                            forceState,
+                            rawMagnitude,
+                            params_.sectionalReentryForceResponse,
+                            safeDt);
+                    } else {
+                        forceState = rawMagnitude;
+                    }
+                    appliedMagnitude = std::max(forceState, 0.0f);
+                }
+                if (appliedMagnitude > 0.01f) {
+                    sectionalCandidates.push_back(
+                        SectionalEntryCandidate{
+                            inwardWorld,
+                            contactWorld,
+                            appliedMagnitude,
+                            addedMass});
+                    rawSectionalMagnitude += appliedMagnitude;
+                }
+                previousSectionEntryMomentum_[i] = entryMomentum;
+                previousSectionContactValid_[i] = std::uint8_t{1};
+            }
+        }
+
+        if (rawSectionalMagnitude > 0.0f) {
+            float sectionalScale = 1.0f;
+            if (body.mass > 0.0f && params_.sectionalReentryMaxToWeight > 0.0f) {
+                const float maximumMagnitude =
+                    body.mass * params_.gravity * params_.sectionalReentryMaxToWeight;
+                sectionalScale = std::min(maximumMagnitude / rawSectionalMagnitude, 1.0f);
+            }
+            for (const SectionalEntryCandidate& candidate : sectionalCandidates) {
+                const Vec3 force =
+                    candidate.forceDirection * (candidate.rawMagnitude * sectionalScale);
+                AddCappedForceAtPoint(
+                    total,
+                    lastDebug_,
+                    &HydroDebugState::sectionalReentryForce,
+                    force,
+                    candidate.applicationPoint,
+                    centerOfMassWorld,
+                    params_.maxHydroForcePerStep);
+            }
+        }
+
+        const bool highSpeedFootprint =
+            earlyLengthFroude >= std::max(params_.sprayRootMinimumFroude, 0.0f) &&
+            sprayRoot.projectedArea > kTinyArea &&
+            sprayRoot.surfaceArea > kTinyArea;
+        if (highSpeedFootprint) {
+            const float existingDynamicLiftUp = planing.existingDynamicLiftUp;
+            const float existingPlaningAeration = planing.area > kTinyArea
+                ? Saturate(planing.weightedAeration / planing.area)
+                : 0.0f;
+            const float leadingEdgeAeration =
+                Saturate(sprayRoot.weightedAeration / sprayRoot.surfaceArea);
+            planing.area = sprayRoot.surfaceArea;
+            planing.projectedArea = sprayRoot.projectedArea;
+            planing.aftArea = sprayRoot.aftProjectedArea;
+            planing.aftProjectedArea = sprayRoot.aftProjectedArea;
+            planing.midProjectedArea = sprayRoot.midProjectedArea;
+            planing.foreProjectedArea = sprayRoot.foreProjectedArea;
+            planing.minLocalX = sprayRoot.minLocalX;
+            planing.maxLocalX = sprayRoot.maxLocalX;
+            planing.minLocalZ = sprayRoot.minLocalZ;
+            planing.maxLocalZ = sprayRoot.maxLocalZ;
+            planing.weightedLocalCentroid = sprayRoot.weightedLocalCentroid;
+            planing.aftWeightedLocalCentroid = sprayRoot.aftWeightedLocalCentroid;
+            planing.weightedWorldNormal = sprayRoot.weightedWorldNormal;
+            planing.weightedWaterNormal = sprayRoot.weightedWaterNormal;
+            planing.aftWeightedWaterNormal = sprayRoot.aftWeightedWaterNormal;
+            planing.weightedWaterVelocity = sprayRoot.weightedWaterVelocity;
+            planing.weightedAeration =
+                std::max(existingPlaningAeration, leadingEdgeAeration) * sprayRoot.surfaceArea;
+            planing.existingDynamicLiftUp = existingDynamicLiftUp;
+        }
+    }
+
+    lastDebug_.aftKeelDepth = aftKeelDepth;
+    lastDebug_.midKeelDepth = midKeelDepth;
+    lastDebug_.foreKeelDepth = foreKeelDepth;
+    lastDebug_.portChineClearance = minimumPortChineClearance;
+    lastDebug_.starboardChineClearance = minimumStarboardChineClearance;
+    lastDebug_.maximumHullSideImmersion = std::max(
+        std::max(-minimumPortChineClearance, -minimumStarboardChineClearance),
+        0.0f);
+    lastDebug_.sprayRootWettedBeam = sprayRoot.maxWettedBeam;
+    lastDebug_.sprayRootWettedLength = sprayRoot.projectedArea > kTinyArea
+        ? sprayRoot.wettedLength
+        : 0.0f;
+    lastDebug_.sprayRootProjectedArea = sprayRoot.projectedArea;
+    lastDebug_.sectionalAddedMass = totalSectionalAddedMass;
+    lastDebug_.visualPhysicsWaterlineError = params_.visualPhysicsWaterlineError;
+
     if (lastDebug_.submergedArea > kTinyArea) {
         lastDebug_.submergedCentroidWorld = submergedWeightedCentroid / lastDebug_.submergedArea;
         lastDebug_.submergedAeration = Saturate(lastDebug_.submergedAeration / lastDebug_.submergedArea);
@@ -1537,6 +2050,15 @@ ForceTorque BoatHydroController::ComputeForces(
         EffectiveWaterDensity(params_, lastDebug_.submergedAeration);
     const float planingWaterDensity =
         EffectiveWaterDensity(params_, lastDebug_.planingAeration);
+    const float planingDynamicPressure =
+        0.5f * planingWaterDensity * planingForwardSpeed * planingForwardSpeed;
+    const float requiredPressurePatchArea =
+        body.mass > 0.0f && params_.gravity > 0.0f && planingDynamicPressure > kTinySpeed
+            ? body.mass * params_.gravity /
+                (planingDynamicPressure *
+                 std::max(params_.sprayRootReferenceLiftCoefficient, 0.01f))
+            : std::max(params_.beam * params_.waterlineLength, 0.01f);
+    lastDebug_.planingDynamicPressure = planingDynamicPressure;
 
     // A planing bottom that skips free of the surface or runs through aerated
     // whitewater does not instantly regain clean, attached pressure. Track that
@@ -1551,14 +2073,20 @@ ForceTorque BoatHydroController::ComputeForces(
             std::max(params_.beam * params_.waterlineLength, 0.01f);
         lastDebug_.planingAreaRatio =
             Saturate(planing.projectedArea / referencePlaningArea);
-        const float ventilationFullAreaRatio =
-            std::max(std::min(
-                params_.planingVentilationFullAreaRatio,
-                params_.planingVentilationCleanAreaRatio), 0.0f);
-        const float ventilationCleanAreaRatio =
-            std::max(std::max(
-                params_.planingVentilationFullAreaRatio,
-                params_.planingVentilationCleanAreaRatio), ventilationFullAreaRatio + 1.0e-4f);
+        const float requiredAreaRatio =
+            requiredPressurePatchArea / referencePlaningArea;
+        const float ventilationFullAreaRatio = params_.sprayRootPlaningEnabled
+            ? std::max(requiredAreaRatio * 0.12f, 1.0e-5f)
+            : std::max(std::min(
+                  params_.planingVentilationFullAreaRatio,
+                  params_.planingVentilationCleanAreaRatio), 0.0f);
+        const float ventilationCleanAreaRatio = params_.sprayRootPlaningEnabled
+            ? std::max(
+                  requiredAreaRatio * std::max(params_.sprayRootFullSupportFraction, 0.20f),
+                  ventilationFullAreaRatio + 1.0e-4f)
+            : std::max(std::max(
+                  params_.planingVentilationFullAreaRatio,
+                  params_.planingVentilationCleanAreaRatio), ventilationFullAreaRatio + 1.0e-4f);
         const float intermittentContactVentilation =
             (1.0f - SmoothStep(
                 ventilationFullAreaRatio,
@@ -2493,24 +3021,27 @@ ForceTorque BoatHydroController::ComputeForces(
             params_.planingStartFroude,
             params_.planingFullFroude,
             lastDebug_.planingLengthFroude);
-        const float attachedSupportStart =
-            std::max(
-                std::min(
-                    params_.planingVentilationFullAreaRatio,
-                    params_.planingVentilationCleanAreaRatio),
-                0.0f);
-        const float attachedSupportFull =
-            std::max(
-                std::max(
-                    params_.planingVentilationFullAreaRatio,
-                    params_.planingVentilationCleanAreaRatio),
-                attachedSupportStart + 1.0e-4f);
         const float referencePlaningArea =
             std::max(params_.beam * params_.waterlineLength, 0.01f);
-        float attachedPlaningSupport = SmoothStep(
-            attachedSupportStart,
-            attachedSupportFull,
-            lastDebug_.planingAreaRatio);
+        const float requiredAreaRatio = requiredPressurePatchArea / referencePlaningArea;
+        const float attachedSupportStart = params_.sprayRootPlaningEnabled
+            ? std::max(requiredAreaRatio * 0.10f, 1.0e-5f)
+            : std::max(
+                  std::min(
+                      params_.planingVentilationFullAreaRatio,
+                      params_.planingVentilationCleanAreaRatio),
+                  0.0f);
+        const float attachedSupportFull = params_.sprayRootPlaningEnabled
+            ? std::max(
+                  requiredAreaRatio * std::max(params_.sprayRootFullSupportFraction, 0.20f),
+                  attachedSupportStart + 1.0e-4f)
+            : std::max(
+                  std::max(
+                      params_.planingVentilationFullAreaRatio,
+                      params_.planingVentilationCleanAreaRatio),
+                  attachedSupportStart + 1.0e-4f);
+        float attachedPlaningSupport =
+            SmoothStep(attachedSupportStart, attachedSupportFull, lastDebug_.planingAreaRatio);
         float airedOutBlend = 0.0f;
         float airedOutContactSupport = 0.0f;
         float airedOutSupportBlend = 0.0f;
@@ -2521,10 +3052,12 @@ ForceTorque BoatHydroController::ComputeForces(
                 params_.airedOutStartFroude,
                 params_.airedOutFullFroude,
                 lastDebug_.planingLengthFroude);
-            const float airedOutFullAreaRatio =
-                std::max(params_.airedOutPlaningAreaCleanRatio, 1.0e-4f);
-            const float aftContactFullRatio =
-                std::max(params_.airedOutAftContactFullRatio, 1.0e-4f);
+            const float airedOutFullAreaRatio = params_.sprayRootPlaningEnabled
+                ? std::max(requiredAreaRatio * 0.72f, 1.0e-5f)
+                : std::max(params_.airedOutPlaningAreaCleanRatio, 1.0e-4f);
+            const float aftContactFullRatio = params_.sprayRootPlaningEnabled
+                ? std::max(requiredAreaRatio * 0.42f, 1.0e-5f)
+                : std::max(params_.airedOutAftContactFullRatio, 1.0e-4f);
             const float totalContactSupport =
                 Saturate(lastDebug_.planingAreaRatio / airedOutFullAreaRatio);
             const float aftContactRatio =
@@ -2698,9 +3231,18 @@ ForceTorque BoatHydroController::ComputeForces(
                 planingCenterOfPressureLocalState_ = targetCpLocal;
                 planingCenterOfPressureStateValid_ = true;
             } else {
+                const bool reentryCpResponse =
+                    ridePhase_ == HydroRidePhase::Airborne ||
+                    ridePhase_ == HydroRidePhase::Touchdown ||
+                    ridePhase_ == HydroRidePhase::ProgressiveWetting;
+                const float cpResponse = reentryCpResponse
+                    ? std::max(
+                        params_.planingCenterOfPressureResponse,
+                        params_.planingCenterOfPressureReentryResponse)
+                    : params_.planingCenterOfPressureResponse;
                 const float cpBlend =
                     1.0f -
-                    std::exp(-params_.planingCenterOfPressureResponse * safeDt);
+                    std::exp(-cpResponse * safeDt);
                 planingCenterOfPressureLocalState_ +=
                     (targetCpLocal - planingCenterOfPressureLocalState_) * Saturate(cpBlend);
                 planingCenterOfPressureLocalState_.x =
@@ -2825,19 +3367,27 @@ ForceTorque BoatHydroController::ComputeForces(
             // drops, because a dry or unloaded running surface cannot keep
             // carrying old lift.
             planingLiftStateUpdated = true;
-            if (params_.planingLiftResponse > 0.0f) {
+            const float planingLiftResponse =
+                missingLiftUp < planingLiftState_ && params_.planingLiftReleaseResponse > 0.0f
+                    ? params_.planingLiftReleaseResponse
+                    : params_.planingLiftResponse;
+            if (planingLiftResponse > 0.0f) {
                 planingLiftState_ = ApproachExponential(
                     planingLiftState_,
                     missingLiftUp,
-                    params_.planingLiftResponse,
+                    planingLiftResponse,
                     safeDt);
-                planingLiftState_ = std::min(planingLiftState_, missingLiftUp);
             } else {
                 planingLiftState_ = missingLiftUp;
             }
             planingLiftState_ = std::max(planingLiftState_, 0.0f);
             const float appliedMissingLiftUp = planingLiftState_;
             lastDebug_.planingAppliedLiftUp = appliedMissingLiftUp;
+            const float pressureArea = std::max(planing.projectedArea, 1.0e-4f);
+            lastDebug_.planingPressureCoefficient = planingDynamicPressure > kTinySpeed
+                ? (planing.existingDynamicLiftUp + appliedMissingLiftUp) /
+                    (planingDynamicPressure * pressureArea)
+                : 0.0f;
             lastDebug_.planingLiftLagRatio = missingLiftUp > kTinySpeed
                 ? Saturate(appliedMissingLiftUp / missingLiftUp)
                 : 1.0f;
@@ -3410,7 +3960,7 @@ ForceTorque BoatHydroController::ComputeForces(
         params_,
         body,
         input,
-        water,
+        coupledWater,
         safeDt,
         controlSurfaceVentilationState_,
         centerOfMassWorld,
@@ -3422,9 +3972,365 @@ ForceTorque BoatHydroController::ComputeForces(
         params_,
         body,
         input,
-        water,
+        coupledWater,
         centerOfMassWorld,
         horizontalForward);
+
+    // Treat rough-water running as a persistent contact cycle rather than a
+    // collection of unrelated instantaneous force cues. The same hysteretic
+    // state is exposed to handling assists, VFX, telemetry, and benchmarks.
+    const float rideReferenceArea =
+        std::max(params_.beam * params_.waterlineLength, 0.01f);
+    const float submergedAreaRatio =
+        Saturate(lastDebug_.submergedArea / rideReferenceArea);
+    const float planingProjectedAreaRatio =
+        Saturate(planing.projectedArea / rideReferenceArea);
+    const float displacementContact01 =
+        SmoothStep(0.0015f, 0.020f, submergedAreaRatio);
+    const float planingContact01 =
+        SmoothStep(0.00035f, 0.010f, planingProjectedAreaRatio);
+    const float hullContact01 = std::max(displacementContact01, planingContact01);
+    const auto zoneContact01 = [&](float projectedArea) {
+        return SmoothStep(
+            0.00020f,
+            0.0060f,
+            Saturate(projectedArea / rideReferenceArea));
+    };
+    lastDebug_.hullContact01 = hullContact01;
+    lastDebug_.aftPlaningContact01 = zoneContact01(planing.aftProjectedArea);
+    lastDebug_.midPlaningContact01 = zoneContact01(planing.midProjectedArea);
+    lastDebug_.forePlaningContact01 = zoneContact01(planing.foreProjectedArea);
+
+    contactDutyCycle_ = ApproachExponential(
+        contactDutyCycle_,
+        hullContact01 > 0.10f ? 1.0f : 0.0f,
+        std::max(params_.rideStateContactDutyResponse, 0.01f),
+        safeDt);
+    contactDutyCycle_ = Saturate(contactDutyCycle_);
+
+    const float sectionalWettedAreaGrowthRate =
+        previousPlaningAreaValid_
+            ? std::max(
+                (planing.projectedArea - previousPlaningProjectedArea_) / safeDt,
+                0.0f)
+            : 0.0f;
+    lastDebug_.sectionalWettedAreaGrowthRate = sectionalWettedAreaGrowthRate;
+
+    Vec3 firstContactLocal = Vec3(0.0f, 0.0f, -params_.waterlineLength * 0.5f);
+    if (planing.area > kTinyArea) {
+        firstContactLocal = planing.weightedLocalCentroid / planing.area;
+    }
+    const Vec3 firstContactWorld = TransformPoint(body, firstContactLocal);
+    const WaterSample firstContactWater = sampleHydroWater(firstContactWorld);
+    const Vec3 firstContactNormal = NormalizeOr(firstContactWater.normal, worldUp);
+    const Vec3 firstContactRelativeVelocity =
+        PointVelocity(body, firstContactWorld, centerOfMassWorld) - firstContactWater.velocity;
+    const float firstContactNormalSpeed =
+        std::max(-Dot(firstContactRelativeVelocity, firstContactNormal), 0.0f);
+    const float firstContactFromTransom = Saturate(
+        firstContactLocal.z / std::max(params_.waterlineLength, 0.01f) + 0.5f);
+    const float bodyPitchDegrees = Degrees(std::asin(Clamp(bodyForward.y, -1.0f, 1.0f)));
+    const Vec3 bodyUp = NormalizeOr(TransformDirection(body, Vec3::Up()), worldUp);
+    const float bodyRollDegrees = Degrees(std::atan2(bodyRight.y, bodyUp.y));
+    const float highSpeedRideThreshold =
+        std::max(
+            params_.planingStartFroude *
+                std::max(params_.rideStatePlaningFroudeScale, 0.1f),
+            0.35f);
+    const bool highSpeedRide = lastDebug_.planingLengthFroude >= highSpeedRideThreshold;
+    const float contactChange = hullContact01 - previousHullContact01_;
+    ridePhaseTime_ += safeDt;
+    bool touchdownEvent = false;
+
+    const auto transitionRidePhase = [&](HydroRidePhase nextPhase) {
+        if (ridePhase_ == nextPhase) {
+            return;
+        }
+
+        ridePhase_ = nextPhase;
+        ridePhaseTime_ = 0.0f;
+        if (nextPhase == HydroRidePhase::Airborne) {
+            takeoffForwardSpeed_ = forwardSpeed;
+            airborneDuration_ = 0.0f;
+            touchdownIntegratedImpulse_ = 0.0f;
+            touchdownSpeedLoss_ = 0.0f;
+            timeSinceTouchdown_ = 0.0f;
+        } else if (nextPhase == HydroRidePhase::Touchdown) {
+            touchdownEvent = true;
+            ++touchdownCount_;
+            lastAirborneDuration_ = airborneDuration_;
+            touchdownPitchDegrees_ = bodyPitchDegrees;
+            touchdownRollDegrees_ = bodyRollDegrees;
+            touchdownNormalSpeed_ = firstContactNormalSpeed;
+            touchdownFirstContactFromTransom_ = firstContactFromTransom;
+            touchdownIntegratedImpulse_ = 0.0f;
+            touchdownSpeedLoss_ = std::max(takeoffForwardSpeed_ - forwardSpeed, 0.0f);
+            timeSinceTouchdown_ = 0.0f;
+            touchdownInitialKeelDepth_ = std::max(
+                lastDebug_.aftKeelDepth,
+                std::max(lastDebug_.midKeelDepth, lastDebug_.foreKeelDepth));
+            touchdownPeakForce_ = 0.0f;
+            touchdownPenetrationBeforePeak_ = 0.0f;
+            // Momentum closure is a linear-momentum audit for the rigid body.
+            // Keep the local point/angular entry speed above for Wagner force
+            // telemetry, but use COM velocity here so force impulse and momentum
+            // change refer to the same physical quantity.
+            const float incomingComNormalSpeed = std::max(
+                -Dot(body.linearVelocity - firstContactWater.velocity, firstContactNormal),
+                0.0f);
+            if (!touchdownMomentumAuditActive_) {
+                touchdownIncomingNormalMomentum_ = body.mass * incomingComNormalSpeed;
+                touchdownOutgoingNormalMomentum_ = 0.0f;
+                touchdownNetNormalImpulse_ = 0.0f;
+                touchdownMomentumClosureComplete_ = false;
+                touchdownMomentumAuditActive_ = true;
+                touchdownMomentumAuditTime_ = 0.0f;
+                touchdownContactNormalWorld_ = firstContactNormal;
+                touchdownContactLocal_ = firstContactLocal;
+            }
+            fullHullContactDuration_ = 0.0f;
+            chineSubmergedDuration_ = 0.0f;
+        } else if (nextPhase == HydroRidePhase::SettledPlaning) {
+            lastTouchdownIntegratedImpulse_ = touchdownIntegratedImpulse_;
+            lastTouchdownSpeedLoss_ = touchdownSpeedLoss_;
+            lastPropellerHookupDelay_ = timeSinceTouchdown_;
+        }
+    };
+
+    if (!highSpeedRide) {
+        transitionRidePhase(HydroRidePhase::Displacement);
+        airborneDuration_ = 0.0f;
+        timeSinceTouchdown_ = 0.0f;
+    } else {
+        switch (ridePhase_) {
+        case HydroRidePhase::Displacement:
+            transitionRidePhase(
+                hullContact01 > 0.55f
+                    ? HydroRidePhase::SupportedPlaning
+                    : HydroRidePhase::Unloading);
+            break;
+        case HydroRidePhase::SupportedPlaning:
+        case HydroRidePhase::SettledPlaning:
+            if (hullContact01 < 0.34f &&
+                (contactChange < -0.01f || Dot(body.linearVelocity, worldUp) > 0.05f)) {
+                transitionRidePhase(HydroRidePhase::Unloading);
+            }
+            break;
+        case HydroRidePhase::Unloading:
+            if (hullContact01 < 0.075f) {
+                transitionRidePhase(HydroRidePhase::Airborne);
+            } else if (hullContact01 > 0.68f && contactChange >= 0.0f) {
+                transitionRidePhase(HydroRidePhase::SupportedPlaning);
+            }
+            break;
+        case HydroRidePhase::Airborne:
+            airborneDuration_ += safeDt;
+            if (hullContact01 > 0.14f) {
+                transitionRidePhase(HydroRidePhase::Touchdown);
+            }
+            break;
+        case HydroRidePhase::Touchdown:
+            timeSinceTouchdown_ += safeDt;
+            if (hullContact01 < 0.055f) {
+                transitionRidePhase(HydroRidePhase::Airborne);
+            } else if (ridePhaseTime_ >= 0.045f) {
+                transitionRidePhase(HydroRidePhase::ProgressiveWetting);
+            }
+            break;
+        case HydroRidePhase::ProgressiveWetting:
+            timeSinceTouchdown_ += safeDt;
+            if (hullContact01 < 0.055f) {
+                transitionRidePhase(HydroRidePhase::Airborne);
+            } else if (ridePhaseTime_ >= 0.10f || hullContact01 > 0.72f) {
+                transitionRidePhase(HydroRidePhase::PropellerRehook);
+            }
+            break;
+        case HydroRidePhase::PropellerRehook:
+            timeSinceTouchdown_ += safeDt;
+            if (hullContact01 < 0.055f) {
+                transitionRidePhase(HydroRidePhase::Airborne);
+            } else if ((lastDebug_.propellerSubmersion > 0.24f &&
+                        lastDebug_.propellerVentilation < 0.82f &&
+                        ridePhaseTime_ >= 0.04f) ||
+                       ridePhaseTime_ >= 0.75f) {
+                transitionRidePhase(HydroRidePhase::SettledPlaning);
+            }
+            break;
+        }
+    }
+
+    // A sectional entry term converts progressive spray-root/wetted-area growth
+    // into added-mass impulse. It is deliberately event-gated so it cannot act
+    // as a permanent extra planing lift or a direct pitch controller.
+    if (planingHullSections_.empty() &&
+        (ridePhase_ == HydroRidePhase::Touchdown ||
+         ridePhase_ == HydroRidePhase::ProgressiveWetting) &&
+        params_.sectionalReentryAddedMassScale > 0.0f &&
+        lastAirborneDuration_ >=
+            std::max(params_.sectionalReentryMinimumAirborneSeconds, 0.0f) &&
+        sectionalWettedAreaGrowthRate > 0.0f &&
+        firstContactNormalSpeed > 0.02f &&
+        planing.projectedArea > kTinyArea) {
+        const float effectiveWettedBeam = Clamp(
+            planing.maxLocalX - planing.minLocalX,
+            params_.beam * 0.15f,
+            std::max(params_.beam, 0.15f));
+        const float deadriseRelief = Clamp(lastDebug_.slammingDeadriseFactor, 0.18f, 1.0f);
+        const float addedMassRate =
+            std::max(params_.waterDensity, 0.0f) *
+            sectionalWettedAreaGrowthRate *
+            effectiveWettedBeam *
+            0.12f *
+            deadriseRelief;
+        float sectionalMagnitude =
+            addedMassRate *
+            firstContactNormalSpeed *
+            params_.sectionalReentryAddedMassScale;
+        if (body.mass > 0.0f && params_.sectionalReentryMaxToWeight > 0.0f) {
+            sectionalMagnitude = std::min(
+                sectionalMagnitude,
+                body.mass * params_.gravity * params_.sectionalReentryMaxToWeight);
+        }
+        const Vec3 sectionalForce = firstContactNormal * sectionalMagnitude;
+        AddCappedForceAtPoint(
+            total,
+            lastDebug_,
+            &HydroDebugState::sectionalReentryForce,
+            sectionalForce,
+            firstContactWorld,
+            centerOfMassWorld,
+            params_.maxHydroForcePerStep);
+    }
+
+    const float impactForceMagnitude =
+        Length(lastDebug_.slammingForce) + Length(lastDebug_.sectionalReentryForce);
+    lastDebug_.impactDissipationPower = impactForceMagnitude * firstContactNormalSpeed;
+    impactAerationEnergy_ =
+        impactAerationEnergy_ * std::exp(-safeDt / 1.8f) +
+        lastDebug_.impactDissipationPower * safeDt;
+    const float impactEnergyReference =
+        std::max(
+            body.mass * params_.gravity * std::max(params_.beam, 0.5f),
+            1.0f);
+    const float generatedImpactAeration =
+        SmoothStep(
+            0.018f,
+            0.55f,
+            impactAerationEnergy_ / impactEnergyReference) *
+        Clamp(params_.impactAerationFeedbackScale, 0.0f, 1.0f);
+    if ((touchdownEvent || ridePhase_ == HydroRidePhase::ProgressiveWetting) &&
+        generatedImpactAeration > 0.01f) {
+        const float contactSide = std::abs(firstContactLocal.x) > 0.05f
+            ? std::copysign(1.0f, firstContactLocal.x)
+            : 0.0f;
+        impactAerationCenterWorld_ =
+            firstContactWorld - horizontalForward * (params_.beam * 0.42f) +
+            horizontalRight * (contactSide * params_.beam * 0.18f);
+        impactAerationAdvectionVelocity_ =
+            firstContactWater.velocity -
+            NormalizeOr(
+                ProjectOnPlane(firstContactRelativeVelocity, worldUp),
+                horizontalForward) *
+                (0.04f * Length(ProjectOnPlane(firstContactRelativeVelocity, worldUp)));
+        impactAerationRadius_ =
+            std::max(params_.beam, 0.2f) *
+            std::max(params_.impactAerationRadiusScale, 0.1f) *
+            (0.62f + generatedImpactAeration * 0.58f);
+        impactAerationFeedback_ = std::max(
+            impactAerationFeedback_,
+            generatedImpactAeration);
+    }
+    if (ridePhase_ == HydroRidePhase::Touchdown ||
+        ridePhase_ == HydroRidePhase::ProgressiveWetting ||
+        ridePhase_ == HydroRidePhase::PropellerRehook) {
+        touchdownIntegratedImpulse_ += impactForceMagnitude * safeDt;
+        touchdownSpeedLoss_ = std::max(
+            touchdownSpeedLoss_,
+            std::max(takeoffForwardSpeed_ - forwardSpeed, 0.0f));
+
+        const float currentKeelDepth = std::max(
+            lastDebug_.aftKeelDepth,
+            std::max(lastDebug_.midKeelDepth, lastDebug_.foreKeelDepth));
+        if (impactForceMagnitude > touchdownPeakForce_) {
+            touchdownPeakForce_ = impactForceMagnitude;
+            touchdownPenetrationBeforePeak_ = std::max(
+                currentKeelDepth - touchdownInitialKeelDepth_,
+                0.0f);
+        }
+        if (lastDebug_.aftPlaningContact01 > 0.72f &&
+            lastDebug_.midPlaningContact01 > 0.72f &&
+            lastDebug_.forePlaningContact01 > 0.72f) {
+            fullHullContactDuration_ += safeDt;
+        }
+        if (lastDebug_.portChineClearance < 0.0f ||
+            lastDebug_.starboardChineClearance < 0.0f) {
+            chineSubmergedDuration_ += safeDt;
+        }
+    }
+
+    // Keep the linear-momentum audit alive across momentary contact flicker.
+    // A coarse mesh can briefly leave and re-enter the surface while the same
+    // physical landing is still arresting downward COM momentum.
+    if (touchdownMomentumAuditActive_ && !touchdownMomentumClosureComplete_) {
+        const Vec3 touchdownContactWorld = TransformPoint(body, touchdownContactLocal_);
+        const WaterSample touchdownContactWater = sampleHydroWater(touchdownContactWorld);
+        const float signedTouchdownNormalSpeed = Dot(
+            body.linearVelocity - touchdownContactWater.velocity,
+            touchdownContactNormalWorld_);
+        const float gravityNormalForce =
+            body.mass * params_.gravity * Dot(worldUp, touchdownContactNormalWorld_);
+        touchdownNetNormalImpulse_ +=
+            (Dot(total.force, touchdownContactNormalWorld_) - gravityNormalForce) * safeDt;
+        touchdownOutgoingNormalMomentum_ = std::max(
+            touchdownOutgoingNormalMomentum_,
+            body.mass * std::max(signedTouchdownNormalSpeed, 0.0f));
+        touchdownMomentumAuditTime_ += safeDt;
+        if (signedTouchdownNormalSpeed >= -0.02f) {
+            touchdownMomentumClosureComplete_ = true;
+            touchdownMomentumAuditActive_ = false;
+        } else if (touchdownMomentumAuditTime_ > 2.0f) {
+            touchdownMomentumAuditActive_ = false;
+        }
+    }
+
+    lastDebug_.ridePhase = ridePhase_;
+    lastDebug_.ridePhaseTime = ridePhaseTime_;
+    lastDebug_.contactDutyCycle = contactDutyCycle_;
+    lastDebug_.airborneDuration = airborneDuration_;
+    lastDebug_.lastAirborneDuration = lastAirborneDuration_;
+    lastDebug_.touchdownEvent = touchdownEvent;
+    lastDebug_.touchdownCount = touchdownCount_;
+    lastDebug_.touchdownPitchDegrees = touchdownPitchDegrees_;
+    lastDebug_.touchdownRollDegrees = touchdownRollDegrees_;
+    lastDebug_.touchdownNormalSpeed = touchdownNormalSpeed_;
+    lastDebug_.touchdownFirstContactFromTransom = touchdownFirstContactFromTransom_;
+    lastDebug_.touchdownFirstContactTime = lastAirborneDuration_;
+    lastDebug_.touchdownIntegratedImpulse = touchdownIntegratedImpulse_;
+    lastDebug_.lastTouchdownIntegratedImpulse = lastTouchdownIntegratedImpulse_;
+    lastDebug_.touchdownSpeedLoss = touchdownSpeedLoss_;
+    lastDebug_.lastTouchdownSpeedLoss = lastTouchdownSpeedLoss_;
+    lastDebug_.propellerHookupDelay = timeSinceTouchdown_;
+    lastDebug_.lastPropellerHookupDelay = lastPropellerHookupDelay_;
+    lastDebug_.impactAerationEnergy = impactAerationEnergy_;
+    lastDebug_.impactAerationCenterWorld = impactAerationCenterWorld_;
+    lastDebug_.impactAerationFeedback = impactAerationFeedback_;
+    lastDebug_.impactAerationRadius = impactAerationRadius_;
+    lastDebug_.touchdownPenetrationBeforePeak = touchdownPenetrationBeforePeak_;
+    lastDebug_.touchdownPeakForce = touchdownPeakForce_;
+    lastDebug_.touchdownIncomingNormalMomentum = touchdownIncomingNormalMomentum_;
+    lastDebug_.touchdownOutgoingNormalMomentum = touchdownOutgoingNormalMomentum_;
+    const float momentumChange =
+        touchdownIncomingNormalMomentum_ + touchdownOutgoingNormalMomentum_;
+    lastDebug_.touchdownNormalMomentumClosure = momentumChange > 1.0f
+        ? touchdownNetNormalImpulse_ / momentumChange
+        : 0.0f;
+    lastDebug_.touchdownMomentumClosureComplete = touchdownMomentumClosureComplete_;
+    lastDebug_.fullHullContactDuration = fullHullContactDuration_;
+    lastDebug_.chineSubmergedDuration = chineSubmergedDuration_;
+
+    previousPlaningProjectedArea_ = planing.projectedArea;
+    previousHullContact01_ = hullContact01;
+    previousPlaningAreaValid_ = true;
 
     // Planing boats tend to bank into a powered turn once the chines and lower
     // hull develop meaningful side load. A purely point-force rudder model can

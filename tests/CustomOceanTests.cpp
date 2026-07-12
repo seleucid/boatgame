@@ -307,7 +307,8 @@ void TestPresetsAreFiniteAndDeterministic() {
              CustomOceanPreset::Calm,
              CustomOceanPreset::MiamiModerate,
              CustomOceanPreset::Rough,
-             CustomOceanPreset::DeepOcean}) {
+             CustomOceanPreset::DeepOcean,
+             CustomOceanPreset::ApacheReference}) {
         CustomOceanSurface a(MakeCustomOceanProfile(preset));
         CustomOceanSurface b(MakeCustomOceanProfile(preset));
         a.SetTime(12.5f);
@@ -669,6 +670,7 @@ void TestKeyWestAppearanceProfileDefaults() {
     const CustomOceanProfile calm = MakeCustomOceanProfile(CustomOceanPreset::Calm);
     const CustomOceanProfile rough = MakeCustomOceanProfile(CustomOceanPreset::Rough);
     const CustomOceanProfile deep = MakeCustomOceanProfile(CustomOceanPreset::DeepOcean);
+    const CustomOceanProfile apache = MakeCustomOceanProfile(CustomOceanPreset::ApacheReference);
 
     assert(still.appearance.appearance == CustomOceanAppearance::KeyWestSandFlats);
     assert(still.significantWaveHeight == 0.0f);
@@ -694,6 +696,15 @@ void TestKeyWestAppearanceProfileDefaults() {
     assert(deep.appearance.glintStrength > rough.appearance.glintStrength);
     assert(deep.appearance.seagrassCoverage == 0.0f);
     assert(deep.significantWaveHeight < 4.0f);
+    assert(apache.seed == 4141u);
+    assert(apache.appearance.appearance == CustomOceanAppearance::OpenOcean);
+    assert(apache.significantWaveHeight > calm.significantWaveHeight);
+    assert(apache.significantWaveHeight < rough.significantWaveHeight);
+    assert(apache.swellHeight > 0.0f);
+    assert(apache.swellWavelength > 35.0f && apache.swellWavelength < 55.0f);
+    assert(apache.physicsComponentCount >= miami.physicsComponentCount);
+    assert(apache.whitecapSlopeStart < miami.whitecapSlopeStart);
+    assert(apache.wakeFoamDecaySeconds > miami.wakeFoamDecaySeconds);
 
     CustomOceanProfile invalid = miami;
     invalid.appearance.shallowDepthMeters = -4.0f;

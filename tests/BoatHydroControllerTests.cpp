@@ -6,6 +6,7 @@
 #include "BoatPhysics/BoatWaterVfx.h"
 #include "BoatPhysics/WakeVisual.h"
 #include "BoatPhysics/WaterVisualShading.h"
+#include "BoatPhysics/WaveAwareThrottleAssist.h"
 #include "BoatPhysics/WaveWorksInterop.h"
 
 #include <algorithm>
@@ -181,6 +182,22 @@ struct AeratedFlatWaterSurface final : IWaterSurface {
         sample.height = 0.0f;
         sample.normal = Vec3::Up();
         sample.aeration = aeration;
+        return sample;
+    }
+};
+
+struct HalfPlaneWaterSurface final : IWaterSurface {
+    bool wetNegativeX = true;
+    float wetHeight = 0.0f;
+    float dryHeight = -10.0f;
+    float aeration = 0.0f;
+
+    WaterSample Sample(const Vec3& worldPosition) const override {
+        const bool negative = worldPosition.x < 0.0f;
+        WaterSample sample;
+        sample.height = negative == wetNegativeX ? wetHeight : dryHeight;
+        sample.normal = Vec3::Up();
+        sample.aeration = negative == wetNegativeX ? aeration : 0.0f;
         return sample;
     }
 };
@@ -4258,6 +4275,95 @@ void TestOffshore47CanCompletePoweredUTurn() {
     assert(minTurnSpeed > 3.0f);
 }
 
+void TestOffshoreVisualAndPhysicsHullWaterlinesAlign() {
+#if defined(BOATPHYSICS_ASSET_ROOT)
+    const std::filesystem::path assetRoot =
+        std::filesystem::path(BOATPHYSICS_ASSET_ROOT) / "boats" / "meshy_model";
+    const HullMesh physicsHull = LoadHullMeshFromObj(assetRoot / "boat_physics_hull.obj");
+    assert(!physicsHull.vertices.empty());
+
+    Vec3 physicsMin(
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max());
+    Vec3 physicsMax(
+        -std::numeric_limits<float>::max(),
+        -std::numeric_limits<float>::max(),
+        -std::numeric_limits<float>::max());
+    for (const Vec3& vertex : physicsHull.vertices) {
+        physicsMin.x = std::min(physicsMin.x, vertex.x);
+        physicsMin.y = std::min(physicsMin.y, vertex.y);
+        physicsMin.z = std::min(physicsMin.z, vertex.z);
+        physicsMax.x = std::max(physicsMax.x, vertex.x);
+        physicsMax.y = std::max(physicsMax.y, vertex.y);
+        physicsMax.z = std::max(physicsMax.z, vertex.z);
+    }
+
+    std::ifstream visualFile(assetRoot / "boat_visual_80s_textured.btm");
+    assert(visualFile.good());
+    Vec3 visualMin = physicsMin;
+    Vec3 visualMax = physicsMax;
+    visualMin = Vec3(
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max());
+    visualMax = Vec3(
+        -std::numeric_limits<float>::max(),
+        -std::numeric_limits<float>::max(),
+        -std::numeric_limits<float>::max());
+    std::string tag;
+    std::size_t visualVertexCount = 0;
+    while (visualFile >> tag) {
+        if (tag == "vt") {
+            Vec3 position;
+            Vec3 normal;
+            float u = 0.0f;
+            float v = 0.0f;
+            visualFile >> position.x >> position.y >> position.z >>
+                normal.x >> normal.y >> normal.z >> u >> v;
+            visualMin.x = std::min(visualMin.x, position.x);
+            visualMin.y = std::min(visualMin.y, position.y);
+            visualMin.z = std::min(visualMin.z, position.z);
+            visualMax.x = std::max(visualMax.x, position.x);
+            visualMax.y = std::max(visualMax.y, position.y);
+            visualMax.z = std::max(visualMax.z, position.z);
+            ++visualVertexCount;
+        } else {
+            std::string ignored;
+            std::getline(visualFile, ignored);
+        }
+    }
+    assert(visualVertexCount > 100000);
+
+    const BoatPreset preset = MakeOffshore47DeepVPreset();
+    const float visualKeelWorld = visualMin.y + preset.visualMeshLocalOffset.y;
+    const float waterlineError = std::abs(visualKeelWorld - physicsMin.y);
+    assert(waterlineError <= 0.05f);
+    assert(Near(waterlineError, preset.hydroParams.visualPhysicsWaterlineError, 0.005f));
+    assert(Near(visualMax.z - visualMin.z, physicsMax.z - physicsMin.z, 0.01f));
+    assert(std::abs((visualMax.x - visualMin.x) - preset.hullDimensions.beam) < 0.01f);
+
+    const std::vector<PlaningHullSectionGeometry> sections =
+        ExtractPlaningHullSections(physicsHull);
+    assert(sections.size() >= 8 && sections.size() <= 13);
+    for (const PlaningHullSectionGeometry& section : sections) {
+        assert(section.portChineLocal.x < section.keelLocal.x);
+        assert(section.starboardChineLocal.x > section.keelLocal.x);
+        assert(section.portChineLocal.y >= section.keelLocal.y - 0.08f);
+        assert(section.starboardChineLocal.y >= section.keelLocal.y - 0.08f);
+    }
+
+    assert(preset.simulatorConfig.centerOfMassLocal.z > physicsMin.z);
+    assert(preset.simulatorConfig.centerOfMassLocal.z < physicsMax.z);
+    assert(std::abs(preset.hydroParams.propellerLocalPosition.x) < preset.hullDimensions.beam * 0.5f);
+    assert(preset.hydroParams.propellerLocalPosition.z >= physicsMin.z - 0.25f);
+    for (const HydroTrimTab& tab : preset.hydroParams.trimTabs) {
+        assert(std::abs(tab.localPosition.x) < preset.hullDimensions.beam * 0.5f);
+        assert(tab.localPosition.z >= physicsMin.z - 0.25f);
+    }
+#endif
+}
+
 void TestReferenceBoatSteeringCreatesTurnResponse() {
     BoatHydroController controller = MakeReferenceController();
     SimpleBoatSimulator simulator = MakeReferenceSimulator();
@@ -5147,6 +5253,189 @@ void TestReferenceBoatRunsOnModerateWindSea() {
     assert(maxSlamming > 0.0f);
 }
 
+BoatHydroController MakeMatchedOffshore47Controller() {
+    const BoatPreset preset = MakeOffshore47DeepVPreset();
+    BoatHydroController controller(preset.hydroParams);
+#if defined(BOATPHYSICS_ASSET_ROOT)
+    const HullMesh matchedHull = LoadHullMeshFromObj(
+        std::filesystem::path(BOATPHYSICS_ASSET_ROOT) /
+        "boats" / "meshy_model" / "boat_physics_hull.obj");
+    if (!matchedHull.vertices.empty()) {
+        controller.SetHullMesh(matchedHull);
+        return controller;
+    }
+#endif
+    controller.SetHullMesh(MakePlaningMonohullHull(preset.hullDimensions));
+    return controller;
+}
+
+RigidBodyState MakeSectionalReentryBody(float height = 0.0f, float downwardSpeed = 3.0f) {
+    const BoatPreset preset = MakeOffshore47DeepVPreset();
+    RigidBodyState body = preset.initialState;
+    body.position = Vec3(0.0f, height, 0.0f);
+    body.orientation = Quat::FromAxisAngle(Vec3::Right(), Radians(2.5f));
+    body.linearVelocity = Vec3(0.0f, -downwardSpeed, 50.0f);
+    return body;
+}
+
+void TestOffshoreSectionalContactMatrix() {
+    const float dt = 1.0f / 120.0f;
+    const BoatInput input{};
+
+    ZRangeWaterSurface aftWater;
+    aftWater.minZ = -8.0f;
+    aftWater.maxZ = -3.5f;
+    BoatHydroController aftController = MakeMatchedOffshore47Controller();
+    const RigidBodyState body = MakeSectionalReentryBody();
+    aftController.ComputeForces(body, input, dt, aftWater);
+    const HydroDebugState aft = aftController.GetLastDebugState();
+    assert(aft.aftKeelDepth > aft.foreKeelDepth + 1.0f);
+
+    ZRangeWaterSurface midWater;
+    midWater.minZ = -1.0f;
+    midWater.maxZ = 1.0f;
+    BoatHydroController midController = MakeMatchedOffshore47Controller();
+    midController.ComputeForces(body, input, dt, midWater);
+    const HydroDebugState mid = midController.GetLastDebugState();
+    assert(mid.midKeelDepth > mid.aftKeelDepth + 1.0f);
+    assert(mid.midKeelDepth > mid.foreKeelDepth + 1.0f);
+
+    HalfPlaneWaterSurface asymmetricWater;
+    BoatHydroController asymmetricController = MakeMatchedOffshore47Controller();
+    const ForceTorque asymmetricForce =
+        asymmetricController.ComputeForces(body, input, dt, asymmetricWater);
+    const HydroDebugState asymmetric = asymmetricController.GetLastDebugState();
+    assert(std::abs(asymmetric.portChineClearance - asymmetric.starboardChineClearance) > 1.0f);
+    assert(std::abs(asymmetricForce.torque.z) > 1.0f);
+}
+
+void TestOffshoreCrestAndTroughContactRemainSectional() {
+    const float dt = 1.0f / 120.0f;
+    RigidBodyState body = MakeSectionalReentryBody(1.25f, 2.5f);
+
+    SineWaveWaterSurface crest;
+    crest.amplitude = 0.85f;
+    crest.wavelength = 42.0f;
+    crest.direction = Vec3::Forward();
+    crest.phase = Pi * 0.5f;
+    BoatHydroController crestController = MakeMatchedOffshore47Controller();
+    crestController.ComputeForces(body, BoatInput{}, dt, crest);
+    const HydroDebugState crestDebug = crestController.GetLastDebugState();
+
+    SineWaveWaterSurface trough = crest;
+    trough.phase = -Pi * 0.5f;
+    BoatHydroController troughController = MakeMatchedOffshore47Controller();
+    troughController.ComputeForces(body, BoatInput{}, dt, trough);
+    const HydroDebugState troughDebug = troughController.GetLastDebugState();
+
+    assert(crestDebug.sprayRootProjectedArea > troughDebug.sprayRootProjectedArea + 0.05f);
+    assert(IsFinite(crestDebug.sectionalReentryForce));
+    assert(IsFinite(troughDebug.sectionalReentryForce));
+}
+
+void TestAeratedWakeSoftensButDoesNotRemoveSectionalReentry() {
+    const float dt = 1.0f / 120.0f;
+    const RigidBodyState body = MakeSectionalReentryBody(0.35f, 4.0f);
+    AeratedFlatWaterSurface clean;
+    clean.aeration = 0.0f;
+    AeratedFlatWaterSurface wake;
+    wake.aeration = 0.78f;
+
+    BoatHydroController cleanController = MakeMatchedOffshore47Controller();
+    BoatHydroController wakeController = MakeMatchedOffshore47Controller();
+    cleanController.ComputeForces(body, BoatInput{}, dt, clean);
+    wakeController.ComputeForces(body, BoatInput{}, dt, wake);
+    const float cleanForce = Length(cleanController.GetLastDebugState().sectionalReentryForce);
+    const float wakeForce = Length(wakeController.GetLastDebugState().sectionalReentryForce);
+
+    assert(cleanForce > 1.0f);
+    assert(wakeForce > 1.0f);
+    assert(wakeForce < cleanForce * 0.96f);
+    assert(wakeController.GetLastDebugState().planingAeration > 0.5f);
+}
+
+void TestOffshoreRideStateCapturesAirborneTouchdownCycle() {
+    const BoatPreset preset = MakeOffshore47DeepVPreset();
+    BoatHydroController controller(preset.hydroParams);
+    controller.SetHullMesh(MakePlaningMonohullHull(preset.hullDimensions));
+
+    FlatWaterSurface water;
+    BoatInput input;
+    input.throttle = 0.75f;
+    const float dt = 1.0f / 120.0f;
+
+    RigidBodyState body = preset.initialState;
+    body.position.y = 3.0f;
+    body.linearVelocity = Vec3(0.0f, 0.8f, 35.0f);
+    for (int i = 0; i < 10; ++i) {
+        controller.ComputeForces(body, input, dt, water);
+    }
+
+    const HydroDebugState airborne = controller.GetLastDebugState();
+    assert(airborne.ridePhase == HydroRidePhase::Airborne);
+    assert(airborne.hullContact01 < 0.08f);
+    assert(airborne.airborneDuration > 0.04f);
+    assert(airborne.touchdownCount == 0);
+
+    body.position.y = -0.42f;
+    body.linearVelocity = Vec3(0.0f, -3.2f, 35.0f);
+    const ForceTorque touchdownForces = controller.ComputeForces(body, input, dt, water);
+    const HydroDebugState touchdown = controller.GetLastDebugState();
+
+    assert(touchdown.ridePhase == HydroRidePhase::Touchdown);
+    assert(touchdown.touchdownEvent);
+    assert(touchdown.touchdownCount == 1);
+    assert(touchdown.lastAirborneDuration >= airborne.airborneDuration);
+    assert(touchdown.touchdownNormalSpeed > 1.0f);
+    assert(touchdown.touchdownFirstContactFromTransom >= 0.0f);
+    assert(touchdown.touchdownFirstContactFromTransom <= 1.0f);
+    assert(touchdown.sectionalWettedAreaGrowthRate > 0.0f);
+    assert(Length(touchdown.sectionalReentryForce) > 0.0f);
+    assert(touchdown.impactDissipationPower > 0.0f);
+    assert(touchdown.impactAerationEnergy > 0.0f);
+    assert(touchdown.impactAerationFeedback > 0.0f);
+    assert(touchdown.impactAerationRadius > preset.hullDimensions.beam * 0.5f);
+    assert(IsFinite(touchdownForces.force));
+    assert(IsFinite(touchdownForces.torque));
+
+    controller.ComputeForces(body, input, dt, water);
+    const HydroDebugState feedback = controller.GetLastDebugState();
+    assert(!feedback.touchdownEvent);
+    assert(feedback.touchdownCount == 1);
+    assert(feedback.submergedAeration > 0.0f);
+    assert(feedback.planingAeration > 0.0f);
+
+    controller.ResetDynamicState();
+    assert(controller.GetLastDebugState().touchdownCount == 1);
+    controller.ComputeForces(body, input, dt, water);
+    assert(controller.GetLastDebugState().touchdownCount == 0);
+}
+
+void TestWaveAwareThrottleAssistPreservesManualControlAndCutsInFlight() {
+    WaveAwareThrottleAssist assist;
+    HydroDebugState debug;
+    const float dt = 1.0f / 120.0f;
+
+    assist.Reset(1.0f);
+    debug.ridePhase = HydroRidePhase::Airborne;
+    float assisted = 1.0f;
+    for (int i = 0; i < 30; ++i) {
+        assisted = assist.Update(1.0f, debug, dt, true);
+    }
+    assert(assisted < 0.70f);
+    assert(assisted >= assist.GetParams().minimumAheadThrottle);
+    assert(assist.GetState().intervention > 0.25f);
+
+    debug.ridePhase = HydroRidePhase::PropellerRehook;
+    for (int i = 0; i < 60; ++i) {
+        assisted = assist.Update(1.0f, debug, dt, true);
+    }
+    assert(assisted > 0.90f);
+
+    assert(assist.Update(0.72f, debug, dt, false) == 0.72f);
+    assert(assist.Update(-0.45f, debug, dt, true) == -0.45f);
+}
+
 } // namespace
 
 int main() {
@@ -5160,6 +5449,7 @@ int main() {
     TestObjHullLoaderParsesAndTransformsMesh();
     TestObjHullLoaderSupportsNegativeIndicesAndObjFaceSyntax();
     TestStagedMeshyPhysicsHullLoadsAndFloats();
+    TestOffshoreVisualAndPhysicsHullWaterlinesAlign();
     TestStagedMeshyPhysicsHullPlanesAndTurns();
     TestStagedMeshyPrototypeVisualMeshFacesForward();
     TestStagedMeshyTopDownLiveryFacesForward();
@@ -5274,6 +5564,11 @@ int main() {
     TestWaveWorksDemoInteropMatchesSampleDefaults();
     TestWaveWorksInteropMapsWindSeaPreset();
     TestReferenceBoatRunsOnModerateWindSea();
+    TestOffshoreSectionalContactMatrix();
+    TestOffshoreCrestAndTroughContactRemainSectional();
+    TestAeratedWakeSoftensButDoesNotRemoveSectionalReentry();
+    TestOffshoreRideStateCapturesAirborneTouchdownCycle();
+    TestWaveAwareThrottleAssistPreservesManualControlAndCutsInFlight();
 
     std::cout << "BoatHydroController tests passed\n";
     return 0;

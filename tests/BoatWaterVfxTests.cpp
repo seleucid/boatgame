@@ -341,6 +341,55 @@ void TestDebugImpactBurstEmitsChineAndEntrySpray() {
     assert(vfx.GetStats().activeEntrySprayParticleCount == CountSprayKind(vfx, BoatWaterEffectKind::Entry));
 }
 
+void TestRideTouchdownEmitsCoherentSpraySheets() {
+    BoatWaterVfxProfile profile;
+    profile.maxSpraySheets = 4;
+    profile.maxSprayParticles = 256;
+    BoatWaterVfxSystem vfx(profile);
+
+    RigidBodyState body;
+    body.mass = 6400.0f;
+    body.linearVelocity = Vec3(0.0f, -2.8f, 36.0f);
+
+    BoatHydroParams params;
+    params.waterlineLength = 14.3f;
+    params.beam = 2.85f;
+
+    HydroDebugState debug;
+    debug.speed = 36.0f;
+    debug.speedThroughWater = 36.0f;
+    debug.speedOverGround = 36.0f;
+    debug.lengthFroude = 3.0f;
+    debug.planingLengthFroude = 3.0f;
+    debug.horizontalThroughWaterVelocity = Vec3(0.0f, 0.0f, 36.0f);
+    debug.ridePhase = HydroRidePhase::Touchdown;
+    debug.touchdownEvent = true;
+    debug.touchdownNormalSpeed = 2.8f;
+    debug.touchdownFirstContactFromTransom = 0.34f;
+    debug.slammingForce = Vec3(0.0f, 120000.0f, 0.0f);
+    debug.sectionalReentryForce = Vec3(0.0f, 26000.0f, 0.0f);
+    debug.slammingWetnessRate = 8.0f;
+    debug.impactAerationEnergy = 92000.0f;
+
+    FlatWaterSurface water;
+    BoatWaterVfxInput input =
+        MakeInput(body, debug, params, water, Vec3(0.0f, 7.0f, -18.0f));
+    input.hullLength = params.waterlineLength;
+    input.beam = params.beam;
+    vfx.Update(input);
+
+    assert(vfx.GetSpraySheets().size() == 2);
+    assert(vfx.GetStats().activeSpraySheetCount == 2);
+    assert(vfx.GetStats().emittedSpraySheets == 2);
+    assert(vfx.GetSpraySheets()[0].sideDirection.x * vfx.GetSpraySheets()[1].sideDirection.x < 0.0f);
+    assert(!vfx.GetDisturbanceImpulses().empty());
+
+    debug.touchdownEvent = false;
+    debug.ridePhase = HydroRidePhase::ProgressiveWetting;
+    vfx.Update(input);
+    assert(vfx.GetSpraySheets().size() == 2);
+}
+
 void TestWakeMorphologyRespondsToHullFormAndPlaning() {
     RigidBodyState body;
     body.mass = 1200.0f;
@@ -438,6 +487,7 @@ int main() {
     TestPropWashAndWakeRipple();
     TestExternalSprayBudgetAgingAndClassification();
     TestDebugImpactBurstEmitsChineAndEntrySpray();
+    TestRideTouchdownEmitsCoherentSpraySheets();
     TestWakeMorphologyRespondsToHullFormAndPlaning();
     TestDeterminism();
 

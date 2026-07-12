@@ -352,6 +352,43 @@ WindSeaPreset MakeOpenWaterSeaPreset(
     }
 }
 
+WindSeaPreset MakeApacheReferenceSeaPreset(
+    const Vec3& dominantDirection,
+    std::uint32_t seed) {
+    WindSeaPreset sea;
+    sea.windSpeed = 10.5f;
+    sea.windDirection = dominantDirection;
+    sea.significantWaveHeight = 0.78f;
+    sea.componentCount = 24;
+    sea.seed = seed != 0 ? seed : 4141u;
+    sea.shortWaveFraction = 0.58f;
+    sea.peakWavelengthScale = 0.88f;
+    sea.directionalSpreadDegrees = 34.0f;
+    sea.spectralPeakEnhancement = 4.6f;
+    sea.crestSharpness = 0.48f;
+
+    // A lower-energy crossing swell prevents a perfectly repetitive head-sea
+    // metronome while keeping the dominant encounters shorter than the hull.
+    sea.swellHeight = 0.30f;
+    sea.swellWavelength = 44.0f;
+    sea.swellDirection = Vec3(-0.24f, 0.0f, 1.0f);
+    sea.swellComponentCount = 4;
+    sea.swellDirectionalSpreadDegrees = 7.0f;
+    sea.swellSteepness = 0.58f;
+    sea.swellCrestSharpness = 0.16f;
+
+    // Rough-water whitewater must be observable by hull, appendage, and prop
+    // samples. These thresholds still require a steep elevated crest; they do
+    // not paint a broad static foam band.
+    sea.crestAerationSlopeStart = 0.12f;
+    sea.crestAerationSlopeFull = 0.32f;
+    sea.crestAerationHeightStart = 0.045f;
+    sea.crestAerationHeightFull = 0.22f;
+    sea.crestAerationScale = 0.92f;
+    sea.aerationDepthScale = 0.85f;
+    return sea;
+}
+
 void OpenWaterWaveSurface::AddWave(const WaveComponent& wave) {
     if (wave.amplitude <= 0.0f || wave.wavelength <= 0.01f) {
         return;

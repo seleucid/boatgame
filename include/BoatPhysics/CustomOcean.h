@@ -18,6 +18,7 @@ enum class CustomOceanPreset {
     MiamiModerate,
     Rough,
     DeepOcean,
+    ApacheReference,
 };
 
 enum class CustomOceanAppearance {

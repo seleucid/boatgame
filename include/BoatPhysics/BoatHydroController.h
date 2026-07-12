@@ -42,6 +42,19 @@ struct BoatInput {
     float trimTabBalance = 0.0f; // -1 more port tab, +1 more starboard tab
 };
 
+enum class HydroRidePhase : std::uint8_t {
+    Displacement,
+    SupportedPlaning,
+    Unloading,
+    Airborne,
+    Touchdown,
+    ProgressiveWetting,
+    PropellerRehook,
+    SettledPlaning,
+};
+
+const char* HydroRidePhaseName(HydroRidePhase phase);
+
 struct HydroControlSurface {
     Vec3 localPosition = Vec3(0.0f, -0.5f, -2.0f);
     Vec3 localChordDirection = Vec3::Forward(); // neutral low-drag direction through water
@@ -121,7 +134,24 @@ struct BoatHydroParams {
     float slammingSteadySubmergedScale = 0.08f; // small residual impact force after a panel is already wet
     float slammingDeadriseRelief = 0.45f; // V-bottom relief: higher deadrise softens bottom impact loads
     float slammingDeadriseReferenceDegrees = 30.0f; // deadrise where full relief is reached
+    float sectionalReentryAddedMassScale = 0.0f; // progressive deep-V wetting force; 0 disables
+    float sectionalReentryMaxToWeight = 0.55f; // cap for the whole Wagner/sectional re-entry force
+    float sectionalReentryForceResponse = 0.0f; // 1/s finite strip-pressure bandwidth; 0 is instantaneous
+    float sectionalReentryMinimumAirborneSeconds = 0.015f; // rejects single-tick contact flicker
+    bool sprayRootPlaningEnabled = false; // derive high-speed support from V-section/water intersections
+    float sprayRootMinimumFroude = 0.70f;
+    float sprayRootPreContactDepth = 0.015f; // m numerical contact skin, not a positional correction
+    float sprayRootReferenceLiftCoefficient = 0.080f; // required pressure-patch area from W/(q*Cl)
+    float sprayRootFullSupportFraction = 0.85f; // fraction of required area giving attached support
+    float wagnerSprayRootExpansion = 1.12f; // liquid pile-up beyond geometric wedge intersection
+    float visualPhysicsWaterlineError = 0.0f; // m, asset calibration telemetry
+    float rideStatePlaningFroudeScale = 0.90f; // ride-cycle tracking begins below nominal planing onset
+    float rideStateContactDutyResponse = 0.80f; // 1/s smoothing for recent wet/dry duty cycle
     float aeratedWaterDensityLoss = 0.18f; // density/load loss in steep aerated crests, 0 disables
+    float impactAerationFeedbackScale = 0.0f; // dissipated landing energy returned as local aeration
+    float impactAerationLifetimeSeconds = 1.8f;
+    float impactAerationRadiusScale = 0.85f; // radius as a multiple of beam
+    float impactAerationDepthScale = 0.45f; // exponential depth decay as a multiple of radius
     float maxHydroForcePerStep = 250000.0f;
 
     float maxThrust = 18000.0f;          // N
@@ -186,7 +216,9 @@ struct BoatHydroParams {
     float maxPlaningTrimDegrees = 15.0f;
     float planingLiftScale = 1.0f;
     float planingLiftResponse = 18.0f;          // 1/s, finite pressure build-up for added Savitsky lift
+    float planingLiftReleaseResponse = 0.0f;    // 1/s, finite pressure release while a wet patch remains; 0 is immediate
     float planingCenterOfPressureResponse = 16.0f; // 1/s, smooths torque arm migration on changing wet patches
+    float planingCenterOfPressureReentryResponse = 72.0f; // faster spray-root relocation after flight
     float planingPitchDampingScale = 0.025f;    // running-surface lift change from pitch-rate normal velocity
     float planingPitchDampingMaxToWeight = 0.10f;
     float planingRollDampingScale = 0.035f;     // running-surface edge lift from roll-rate normal velocity
@@ -288,6 +320,16 @@ struct HullMesh {
     std::vector<std::uint32_t> indices; // triplets, outward winding
 };
 
+// Shared longitudinal V-bottom geometry extracted from the actual physics
+// hull. Rendering probes, spray-root contact, and water-entry forces use these
+// same points so a visual asset cannot silently have a different waterline.
+struct PlaningHullSectionGeometry {
+    float localZ = 0.0f;
+    Vec3 keelLocal = Vec3::Zero();
+    Vec3 portChineLocal = Vec3::Zero();
+    Vec3 starboardChineLocal = Vec3::Zero();
+};
+
 struct RigidBodyState {
     Vec3 position = Vec3::Zero();
     Quat orientation = Quat::Identity();
@@ -343,6 +385,56 @@ struct HydroDebugState {
     float waveEncounterPitchDegrees = 0.0f;
     float waveEncounterRollDegrees = 0.0f;
 
+    HydroRidePhase ridePhase = HydroRidePhase::Displacement;
+    float ridePhaseTime = 0.0f;
+    float hullContact01 = 0.0f;
+    float aftPlaningContact01 = 0.0f;
+    float midPlaningContact01 = 0.0f;
+    float forePlaningContact01 = 0.0f;
+    float contactDutyCycle = 1.0f;
+    float airborneDuration = 0.0f;
+    float lastAirborneDuration = 0.0f;
+    bool touchdownEvent = false;
+    std::uint32_t touchdownCount = 0;
+    float touchdownPitchDegrees = 0.0f;
+    float touchdownRollDegrees = 0.0f;
+    float touchdownNormalSpeed = 0.0f;
+    float touchdownFirstContactFromTransom = 0.0f;
+    float touchdownFirstContactTime = 0.0f; // seconds after takeoff
+    float sectionalWettedAreaGrowthRate = 0.0f;
+    float touchdownIntegratedImpulse = 0.0f;
+    float lastTouchdownIntegratedImpulse = 0.0f;
+    float touchdownSpeedLoss = 0.0f;
+    float lastTouchdownSpeedLoss = 0.0f;
+    float propellerHookupDelay = 0.0f;
+    float lastPropellerHookupDelay = 0.0f;
+    float impactDissipationPower = 0.0f;
+    float impactAerationEnergy = 0.0f;
+    Vec3 impactAerationCenterWorld = Vec3::Zero();
+    float impactAerationFeedback = 0.0f;
+    float impactAerationRadius = 0.0f;
+    float aftKeelDepth = -1000.0f;       // m below local surface; negative means clear
+    float midKeelDepth = -1000.0f;
+    float foreKeelDepth = -1000.0f;
+    float portChineClearance = 1000.0f;  // m above local surface; negative means immersed
+    float starboardChineClearance = 1000.0f;
+    float maximumHullSideImmersion = 0.0f;
+    float sprayRootWettedBeam = 0.0f;
+    float sprayRootWettedLength = 0.0f;
+    float sprayRootProjectedArea = 0.0f;
+    float planingDynamicPressure = 0.0f;
+    float planingPressureCoefficient = 0.0f;
+    float sectionalAddedMass = 0.0f;
+    float touchdownPenetrationBeforePeak = 0.0f;
+    float touchdownPeakForce = 0.0f;
+    float touchdownIncomingNormalMomentum = 0.0f;
+    float touchdownOutgoingNormalMomentum = 0.0f;
+    float touchdownNormalMomentumClosure = 0.0f;
+    bool touchdownMomentumClosureComplete = false;
+    float fullHullContactDuration = 0.0f;
+    float chineSubmergedDuration = 0.0f;
+    float visualPhysicsWaterlineError = 0.0f;
+
     Vec3 submergedCentroidWorld = Vec3::Zero();
     Vec3 centerOfBuoyancyWorld = Vec3::Zero();
     Vec3 planingCenterOfPressureWorld = Vec3::Zero();
@@ -363,6 +455,7 @@ struct HydroDebugState {
     Vec3 addedMassForce = Vec3::Zero();
     Vec3 heaveDampingForce = Vec3::Zero();
     Vec3 slammingForce = Vec3::Zero();
+    Vec3 sectionalReentryForce = Vec3::Zero();
     Vec3 waveResistanceForce = Vec3::Zero();
     Vec3 waveSlopeResistanceForce = Vec3::Zero();
     Vec3 followingSeaSurfForce = Vec3::Zero();
@@ -447,6 +540,9 @@ public:
 
     void SetHullMesh(const HullMesh& simplifiedHullMesh);
     std::size_t GetHullTriangleCount() const { return triangles_.size(); }
+    const std::vector<PlaningHullSectionGeometry>& GetPlaningHullSections() const {
+        return planingHullSections_;
+    }
 
     ForceTorque ComputeForces(
         const RigidBodyState& body,
@@ -470,10 +566,16 @@ private:
 
     BoatHydroParams params_;
     std::vector<PrecomputedTriangle> triangles_;
+    std::vector<PlaningHullSectionGeometry> planingHullSections_;
     std::vector<float> previousAddedMassNormalVelocity_;
     std::vector<std::uint8_t> previousAddedMassValid_;
     std::vector<float> previousSlammingWetness_;
     std::vector<std::uint8_t> previousSlammingWetnessValid_;
+    std::vector<float> previousSectionEntryMomentum_;
+    std::vector<std::uint8_t> previousSectionContactValid_;
+    std::vector<float> sectionEntryForceState_;
+    std::vector<float> sectionPortSprayRootWidth_;
+    std::vector<float> sectionStarboardSprayRootWidth_;
     std::vector<float> controlSurfaceVentilationState_;
     HydroDebugState lastDebug_;
     float engineRpm_ = 0.0f;
@@ -483,6 +585,44 @@ private:
     float planingVentilation_ = 0.0f;
     Vec3 planingCenterOfPressureLocalState_ = Vec3::Zero();
     bool planingCenterOfPressureStateValid_ = false;
+    HydroRidePhase ridePhase_ = HydroRidePhase::Displacement;
+    float ridePhaseTime_ = 0.0f;
+    float airborneDuration_ = 0.0f;
+    float lastAirborneDuration_ = 0.0f;
+    float contactDutyCycle_ = 1.0f;
+    std::uint32_t touchdownCount_ = 0;
+    float touchdownPitchDegrees_ = 0.0f;
+    float touchdownRollDegrees_ = 0.0f;
+    float touchdownNormalSpeed_ = 0.0f;
+    float touchdownFirstContactFromTransom_ = 0.0f;
+    float touchdownIntegratedImpulse_ = 0.0f;
+    float lastTouchdownIntegratedImpulse_ = 0.0f;
+    float touchdownSpeedLoss_ = 0.0f;
+    float lastTouchdownSpeedLoss_ = 0.0f;
+    float takeoffForwardSpeed_ = 0.0f;
+    float timeSinceTouchdown_ = 0.0f;
+    float lastPropellerHookupDelay_ = 0.0f;
+    float impactAerationEnergy_ = 0.0f;
+    Vec3 impactAerationCenterWorld_ = Vec3::Zero();
+    Vec3 impactAerationAdvectionVelocity_ = Vec3::Zero();
+    float impactAerationFeedback_ = 0.0f;
+    float impactAerationRadius_ = 0.0f;
+    float previousPlaningProjectedArea_ = 0.0f;
+    float previousHullContact01_ = 1.0f;
+    bool previousPlaningAreaValid_ = false;
+    float touchdownInitialKeelDepth_ = 0.0f;
+    float touchdownPeakForce_ = 0.0f;
+    float touchdownPenetrationBeforePeak_ = 0.0f;
+    float touchdownIncomingNormalMomentum_ = 0.0f;
+    float touchdownOutgoingNormalMomentum_ = 0.0f;
+    float touchdownNetNormalImpulse_ = 0.0f;
+    bool touchdownMomentumClosureComplete_ = false;
+    bool touchdownMomentumAuditActive_ = false;
+    float touchdownMomentumAuditTime_ = 0.0f;
+    Vec3 touchdownContactNormalWorld_ = Vec3::Up();
+    Vec3 touchdownContactLocal_ = Vec3::Zero();
+    float fullHullContactDuration_ = 0.0f;
+    float chineSubmergedDuration_ = 0.0f;
 };
 
 } // namespace BoatPhysics

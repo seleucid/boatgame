@@ -38,4 +38,9 @@ HullMesh LoadHullMeshFromObj(
     const std::filesystem::path& path,
     const ObjHullLoadOptions& options = ObjHullLoadOptions{});
 
+// Extracts usable keel/port-chine/starboard-chine stations from a sectioned
+// hydrodynamic mesh. Arbitrary meshes without enough coherent stations return
+// an empty vector instead of inventing contact geometry.
+std::vector<PlaningHullSectionGeometry> ExtractPlaningHullSections(const HullMesh& mesh);
+
 } // namespace BoatPhysics

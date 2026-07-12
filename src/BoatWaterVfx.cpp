@@ -114,6 +114,12 @@ void BoatWaterVfxSystem::SetProfile(const BoatWaterVfxProfile& profile) {
             sprayParticles_.begin() +
                 static_cast<std::ptrdiff_t>(sprayParticles_.size() - profile_.maxSprayParticles));
     }
+    if (spraySheets_.size() > profile_.maxSpraySheets) {
+        spraySheets_.erase(
+            spraySheets_.begin(),
+            spraySheets_.begin() +
+                static_cast<std::ptrdiff_t>(spraySheets_.size() - profile_.maxSpraySheets));
+    }
     if (ripplePatches_.size() > profile_.maxRipplePatches) {
         ripplePatches_.erase(
             ripplePatches_.begin(),
@@ -125,6 +131,7 @@ void BoatWaterVfxSystem::SetProfile(const BoatWaterVfxProfile& profile) {
 void BoatWaterVfxSystem::Reset() {
     foamPatches_.clear();
     sprayParticles_.clear();
+    spraySheets_.clear();
     ripplePatches_.clear();
     ClearFrameCommands();
     lowLodWake_ = BoatLowLodWakeState{};
@@ -184,6 +191,7 @@ void BoatWaterVfxSystem::Update(const BoatWaterVfxInput& input) {
 void BoatWaterVfxSystem::ReserveForProfile() {
     foamPatches_.reserve(profile_.maxFoamPatches);
     sprayParticles_.reserve(profile_.maxSprayParticles);
+    spraySheets_.reserve(profile_.maxSpraySheets);
     ripplePatches_.reserve(profile_.maxRipplePatches);
     foamSplats_.reserve(profile_.maxFrameCommands);
     disturbances_.reserve(profile_.maxFrameCommands);
@@ -238,6 +246,25 @@ void BoatWaterVfxSystem::AgePersistentState(const BoatWaterVfxInput& input, floa
                 return particle.age >= particle.lifetime || particle.lifetime <= 0.0f;
             }),
         sprayParticles_.end());
+
+    for (BoatSpraySheet& sheet : spraySheets_) {
+        sheet.age += dt;
+        const Vec3 airVelocity =
+            input.hydro ? input.hydro->airReferenceVelocity : Vec3::Zero();
+        sheet.velocity += (airVelocity - sheet.velocity) * (1.0f - std::exp(-2.8f * dt));
+        sheet.velocity.y -= 7.5f * dt;
+        sheet.position += sheet.velocity * dt;
+        sheet.width += dt * (1.2f + sheet.intensity * 2.0f);
+        sheet.length += dt * (1.8f + sheet.intensity * 3.2f);
+    }
+    spraySheets_.erase(
+        std::remove_if(
+            spraySheets_.begin(),
+            spraySheets_.end(),
+            [](const BoatSpraySheet& sheet) {
+                return sheet.age >= sheet.lifetime || sheet.lifetime <= 0.0f;
+            }),
+        spraySheets_.end());
 
     for (BoatRipplePatch& ripple : ripplePatches_) {
         ripple.age += dt;
@@ -307,6 +334,21 @@ void BoatWaterVfxSystem::AddSprayParticle(const BoatSprayParticle& particle) {
     }
     sprayParticles_.push_back(clean);
     ++stats_.emittedSprayParticles;
+}
+
+void BoatWaterVfxSystem::AddSpraySheet(const BoatSpraySheet& sheet) {
+    if (profile_.maxSpraySheets == 0 || spraySheets_.size() >= profile_.maxSpraySheets) {
+        ++stats_.droppedSpraySheets;
+        return;
+    }
+    BoatSpraySheet clean = sheet;
+    clean.lifetime = Clamp(clean.lifetime, 0.08f, 1.2f);
+    clean.length = Clamp(clean.length, 0.20f, 12.0f);
+    clean.width = Clamp(clean.width, 0.12f, 8.0f);
+    clean.height = Clamp(clean.height, 0.10f, 8.0f);
+    clean.intensity = Saturate(clean.intensity);
+    spraySheets_.push_back(clean);
+    ++stats_.emittedSpraySheets;
 }
 
 void BoatWaterVfxSystem::EmitExternalSpray(const BoatSprayParticle& particle) {
@@ -635,7 +677,8 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
     const float hullLength = std::max(input.hullLength, 0.1f);
     const float beam = std::max(input.beam, 0.1f);
 
-    const float slamMagnitude = Length(hydro.slammingForce);
+    const float slamMagnitude =
+        Length(hydro.slammingForce) + Length(hydro.sectionalReentryForce);
     const float slamRise = std::max(slamMagnitude - previousSlammingMagnitude_, 0.0f);
     const float wetnessRise = std::max(hydro.slammingWetnessRate - previousSlammingWetnessRate_, 0.0f);
     previousSlammingMagnitude_ = slamMagnitude;
@@ -649,6 +692,16 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
         SmoothStep(0.020f, 0.14f, wetnessRise));
     float impactEnergy =
         Saturate((std::max(forceEnergy * 0.82f, wetnessEnergy * 0.68f) + riseEnergy * 0.38f) * speedGate);
+    const float weight = std::max(body.mass * input.params->gravity, 1.0f);
+    const float storedImpactEnergyRatio =
+        hydro.impactAerationEnergy / (weight * std::max(beam, 0.5f));
+    const float rideEventEnergy = std::max(
+        SmoothStep(0.018f, 0.42f, storedImpactEnergyRatio),
+        SmoothStep(0.35f, 3.8f, hydro.touchdownNormalSpeed));
+    if (hydro.touchdownEvent ||
+        hydro.ridePhase == HydroRidePhase::ProgressiveWetting) {
+        impactEnergy = std::max(impactEnergy, rideEventEnergy * speedGate);
+    }
 
     forcedImpactBurstTimer_ = std::max(forcedImpactBurstTimer_ - dt, 0.0f);
     const bool forcedBurst = forcedImpactBurstTimer_ > 0.0f && forcedImpactBurstIntensity_ > 0.0f;
@@ -659,7 +712,9 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
     const float planingFroude = std::max(hydro.planingLengthFroude, hydro.lengthFroude);
     const float planing = SmoothStep(0.8f, 1.2f, planingFroude);
     const float trimLoad = SmoothStep(2.0f, 7.0f, hydro.trimDegrees);
-    float contact01 = 0.48f + (0.28f - 0.48f) * planing;
+    float contact01 = hydro.touchdownEvent
+        ? hydro.touchdownFirstContactFromTransom
+        : 0.48f + (0.28f - 0.48f) * planing;
     const float impactContactBlend = SmoothStep(0.14f, 0.58f, impactEnergy);
     contact01 += (0.72f - contact01) * impactContactBlend;
     contact01 += 0.06f * trimLoad;
@@ -700,6 +755,32 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
         const float mistRadius = 0.08f + sideEnergy * 0.22f;
         const float forwardJitter = hullLength * (0.025f + sideEnergy * 0.060f);
         const float lateralBase = beam * (0.43f + sideEnergy * 0.06f);
+
+        if (hydro.touchdownEvent && sideEnergy > 0.05f) {
+            Vec3 sheetRoot = WaterSurfacePoint(
+                water,
+                stationCenter + sideOut * (lateralBase * 0.92f),
+                stats_.waterSampleCount,
+                0.045f);
+            const Vec3 waterVelocity =
+                HorizontalWaterVelocity(water, sheetRoot, stats_.waterSampleCount);
+            BoatSpraySheet sheet;
+            sheet.position = sheetRoot;
+            sheet.velocity =
+                waterVelocity * 0.24f +
+                sideOut * (2.6f + speed * (0.14f + sideEnergy * 0.09f)) +
+                pathDirection * (speed * 0.035f) +
+                Vec3::Up() * (0.9f + sideEnergy * 2.8f);
+            sheet.pathDirection = pathDirection;
+            sheet.sideDirection = sideOut;
+            sheet.lifetime = 0.40f + sideEnergy * 0.32f;
+            sheet.length = hullLength * (0.10f + sideEnergy * 0.14f);
+            sheet.width = beam * (0.34f + sideEnergy * 0.48f);
+            sheet.height = beam * (0.30f + sideEnergy * 0.72f);
+            sheet.intensity = sideEnergy;
+            sheet.kind = BoatWaterEffectKind::Entry;
+            AddSpraySheet(sheet);
+        }
 
         for (int i = 0; i < chineCount; ++i) {
             Vec3 p =
@@ -771,7 +852,7 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
             AddDisturbance(BoatWaterDisturbanceImpulse{
                 disturbancePoint,
                 beam * (0.18f + sideEnergy * 0.24f),
-                0.020f + sideEnergy * 0.080f,
+                0.020f + sideEnergy * (hydro.touchdownEvent ? 0.145f : 0.080f),
                 BoatWaterEffectKind::Entry});
         }
     };
@@ -1179,6 +1260,7 @@ void BoatWaterVfxSystem::EmitLowLodWake(const BoatWaterVfxInput& input) {
 void BoatWaterVfxSystem::UpdateStats() {
     stats_.activeFoamPatchCount = foamPatches_.size();
     stats_.activeSprayParticleCount = sprayParticles_.size();
+    stats_.activeSpraySheetCount = spraySheets_.size();
     stats_.activeRipplePatchCount = ripplePatches_.size();
     stats_.activeChineSprayParticleCount = static_cast<std::size_t>(std::count_if(
         sprayParticles_.begin(),
@@ -1203,6 +1285,7 @@ void BoatWaterVfxSystem::UpdateStats() {
     stats_.budgetPressure = std::max({
         BudgetPressure(stats_.activeFoamPatchCount, profile_.maxFoamPatches),
         BudgetPressure(stats_.activeSprayParticleCount, profile_.maxSprayParticles),
+        BudgetPressure(stats_.activeSpraySheetCount, profile_.maxSpraySheets),
         BudgetPressure(stats_.activeRipplePatchCount, profile_.maxRipplePatches),
         BudgetPressure(stats_.commandCount, profile_.maxFrameCommands),
     });

@@ -157,6 +157,84 @@ from near-vertical topsides when a side panel becomes wet. Watch `slammingDeadri
 wave telemetry: values close to `1` mean flat/hard impact; lower values mean the V-bottom relief is
 active.
 
+## Offshore Flight, Sectional Re-entry, And Touchdown
+
+An offshore deep-V does not remain in one generic `planing` state in short chop. It repeatedly
+unloads, loses most hull support, flies ballistically, first touches on an aft or middle V section,
+progressively wets forward, and finally restores propeller and running-surface support. The
+controller exposes that sequence as `HydroRidePhase` rather than inferring it later from vertical
+speed:
+
+```text
+supported-planing -> unloading -> airborne -> touchdown
+                  -> progressive-wetting -> propeller-rehook -> settled-planing
+```
+
+Transitions use Froude number, aft/mid/fore contact, contact duty cycle, propeller submersion, and
+hysteresis. The telemetry records discrete touchdown count, flight duration, landing pitch/roll,
+normal entry speed, first-contact position from the transom, speed loss, integrated impulse, and
+propeller hookup delay. This is intentionally event-based: a 0.25 second airborne skip followed by
+an aft-V landing is physically and visually different from several seconds of ordinary heave even
+if both traces have the same RMS vertical velocity.
+
+The offshore sectional re-entry term is an inexpensive strip-theory approximation to wedge-entry
+added mass. The controller extracts keel and port/starboard chine coordinates from the same staged
+OBJ used to align the rendered boat. Each longitudinal strip intersects its V section with the
+undisturbed leading-edge water surface; this contact exists even when no coarse hull triangle has
+enough deeply clipped area to drive the displacement solver.
+
+```text
+q                   = 0.5 * rho_effective * V_forward^2
+A_required          = W / (q * C_L,reference)
+dc/dt               = pi * max(V_panel_normal, 0) / (2 * tan(beta))
+m_added,strip       = (pi/4) * rho_effective * (c_port^2 + c_starboard^2) * dz
+F_reentry,strip     = d(m_added,strip * V_panel_normal)/dt
+J_touchdown         = integral(F_reentry * dt)
+```
+
+Here `c` is the spray-root half-width on a panel, `beta` is local deadrise, and `dz` is strip length.
+`V_panel_normal` is evaluated at the strip contact point, so it contains heave, forward velocity,
+pitch/roll angular velocity, local running trim, and water orbital velocity. The force is applied at
+each strip rather than at the center of mass; aft, middle, bow, and asymmetric landings therefore
+produce their own pitch/roll moments. `sectionalReentryAddedMassScale` is the real-time strip-model
+calibration and `sectionalReentryMaxToWeight` is a numerical/structural load ceiling, not the source
+of support. `sectionalReentryForceResponse` gives each coarse strip a finite pressure bandwidth so
+one 120 Hz wetting step cannot concentrate an otherwise correct impulse into a single frame. The
+offshore preset's measured loads remain well below its emergency ceiling; the ceiling must not be
+used to shape normal Apache-sea landings.
+
+The high-speed running load is pressure support, not a stiff spring or collision plane. Because
+`q` grows with speed squared, the pressure patch needed to carry the same weight contracts as speed
+rises. The 40/50/55 m/s tow-tank benchmark explicitly checks this. No code directly changes pose or
+velocity at the waterline; penetration is arrested only by integrated panel pressure, Savitsky
+support, added-mass impulse, buoyancy, and damping. Wagner-style water-entry theory and modern
+wedge-impact measurements identify the rapid growth of displaced-liquid added mass and liquid
+pile-up at the spray root as the main entry-load mechanism. The real flow also contains jets,
+compressibility, air cushioning, spray breakup, and three-dimensional separation that this
+real-time model does not fully resolve.
+
+The re-entry pressure center uses `planingCenterOfPressureReentryResponse`, which is deliberately
+faster than the normal running response. This lets support migrate with the newly wetted V without
+teleporting to a target or leaving a long rubber-band torque after touchdown.
+
+`WaveAwareThrottleAssist` is optional and never replaces the user's command. It only reshapes
+positive throttle: wave-climb slope gives a small feed-forward cue, unloading/airborne phases cut
+power, and touchdown/propeller-rehook phases restore it progressively. Reverse and disabled/manual
+operation pass through exactly. This approximates the throttleman's job visible in offshore race
+footage—avoiding a fully loaded propeller re-entering at excessive shaft speed—without becoming an
+attitude autopilot.
+
+Primary references:
+
+- Daniel Savitsky, *Hydrodynamic Design of Planing Hulls* (1964), for planing lift, wetted area,
+  center of pressure, drag, and porpoising relationships:
+  https://doi.org/10.5957/mt1.1964.1.4.71
+- J. M. Oliver, *Second-order Wagner theory for two-dimensional water-entry problems at small
+  deadrise angles* (2007), for wedge-entry wetted-region and upward-force development:
+  https://doi.org/10.1017/S002211200600276X
+- Jain et al., *On wedge-slamming pressures* (2022), for measured pressure fields and the dominant
+  displaced-liquid added-mass contribution: https://doi.org/10.1017/jfm.2021.1129
+
 ## Hydrodynamic Angular Damping
 
 `hydrodynamicPitchDampingCoefficient`, `hydrodynamicYawDampingCoefficient`, and
@@ -219,6 +297,30 @@ drag. This is separate from stateful surface-piercing ventilation: aerated-flow 
 local water sample immediately, while ventilation builds and recovers over time. Watch
 `trimTabAeration` and `controlSurfaceAeration` beside `controlSurfaceVentilation` before weakening
 hull lateral drag or chine/strake grip in rough water.
+
+Touchdown adds a second, local source of aeration. The advancing spray root samples the undisturbed
+water first; impact-generated air is never allowed to soften that first leading edge retroactively.
+The controller then integrates landing dissipation and deposits the aerated patch aft and outward
+from contact before it advects and decays over subsequent fixed ticks:
+
+```text
+P_impact = max(dot(F_water, -v_contact), 0)
+E_impact(t + dt) = decay(E_impact(t)) + P_impact * dt
+rho_effective = rho * (1 - aeration * aeratedWaterDensityLoss)
+```
+
+The resulting field is fed back through the same `IWaterSurface` samples used by hull panels,
+Savitsky support, propellers, trim tabs, and control surfaces. Re-entry therefore leaves temporarily
+softer, less dense water under and behind the hull instead of producing a purely cosmetic spray
+burst. The visible coherent port/starboard spray sheets and the local wake displacement are driven
+from the same touchdown event and energy; particles are reserved for mist and breakup.
+
+Propeller ventilation is kept distinct from this aeration field. Experiments on propellers cycling
+through the free surface show abrupt, regime-dependent thrust and torque losses as air is drawn onto
+the blades; see Califano and Steen, *Identification of ventilation regimes of a marine propeller by
+means of dynamic-loads analysis* (2011): https://doi.org/10.1016/j.oceaneng.2011.07.009. That is why
+`propellerHookupDelay`, geometric submersion, stateful ventilation, and local aeration are reported
+separately.
 
 ## Bow And Wave-Face Maneuvering
 
@@ -679,6 +781,11 @@ Expose these values while driving:
 - Engine RPM, commanded RPM, load ratio, RPM drop, propeller advance ratio, propeller submersion, transient ventilation, cavitation, prop wash speed, prop walk force, propeller drag, and prop torque.
 - Slamming wetness rate, so true water entry can be separated from steady submerged heave.
 - Center of buoyancy and Savitsky planing center of pressure location.
+- Aft/middle/forward keel depth, port/starboard chine clearance, maximum side immersion, spray-root
+  beam/length/projected area, dynamic pressure and pressure coefficient.
+- Sectional added mass and force, first-contact time and longitudinal position, penetration before
+  peak load, touchdown impulse, incoming/outgoing normal momentum, momentum-closure audit,
+  full-hull-contact duration, chine-submerged duration, and visual/physics waterline error.
 
 The `SpeedboatTuningSandbox` and `WaveRideSandbox` executables print these as CSV for flat-water and
 wave runs.

@@ -232,4 +232,112 @@ HullMesh LoadHullMeshFromObj(const std::filesystem::path& path, const ObjHullLoa
     return mesh;
 }
 
+std::vector<PlaningHullSectionGeometry> ExtractPlaningHullSections(const HullMesh& mesh) {
+    std::vector<PlaningHullSectionGeometry> sections;
+    if (mesh.vertices.size() < 12) {
+        return sections;
+    }
+
+    float minZ = std::numeric_limits<float>::max();
+    float maxZ = -std::numeric_limits<float>::max();
+    for (const Vec3& vertex : mesh.vertices) {
+        minZ = std::min(minZ, vertex.z);
+        maxZ = std::max(maxZ, vertex.z);
+    }
+    const float length = maxZ - minZ;
+    if (!std::isfinite(length) || length < 0.5f) {
+        return sections;
+    }
+
+    // The staged and procedural hulls are longitudinal section meshes. Merge
+    // only nearly coincident Z stations; a dense arbitrary render mesh is
+    // intentionally rejected rather than interpreted as hydrodynamic strips.
+    const float zTolerance = std::max(length * 1.0e-5f, 1.0e-5f);
+    std::vector<float> stationZ;
+    stationZ.reserve(mesh.vertices.size());
+    for (const Vec3& vertex : mesh.vertices) {
+        const auto station = std::find_if(
+            stationZ.begin(),
+            stationZ.end(),
+            [&](float z) { return std::abs(vertex.z - z) <= zTolerance; });
+        if (station == stationZ.end()) {
+            stationZ.push_back(vertex.z);
+        }
+    }
+    std::sort(stationZ.begin(), stationZ.end());
+    if (stationZ.size() < 4 || stationZ.size() > 128) {
+        return sections;
+    }
+
+    for (float z : stationZ) {
+        bool foundKeel = false;
+        bool foundPort = false;
+        bool foundStarboard = false;
+        Vec3 keel;
+        Vec3 port;
+        Vec3 starboard;
+        float keelAbsX = std::numeric_limits<float>::max();
+        float portY = std::numeric_limits<float>::max();
+        float starboardY = std::numeric_limits<float>::max();
+
+        for (const Vec3& vertex : mesh.vertices) {
+            if (std::abs(vertex.z - z) > zTolerance) {
+                continue;
+            }
+            const float absX = std::abs(vertex.x);
+            if (!foundKeel || absX < keelAbsX ||
+                (std::abs(absX - keelAbsX) <= 1.0e-5f && vertex.y < keel.y)) {
+                keel = vertex;
+                keelAbsX = absX;
+                foundKeel = true;
+            }
+            if (vertex.x < -0.02f && (!foundPort || vertex.y < portY)) {
+                port = vertex;
+                portY = vertex.y;
+                foundPort = true;
+            }
+            if (vertex.x > 0.02f && (!foundStarboard || vertex.y < starboardY)) {
+                starboard = vertex;
+                starboardY = vertex.y;
+                foundStarboard = true;
+            }
+        }
+
+        if (!foundKeel || !foundPort || !foundStarboard) {
+            continue;
+        }
+        const float portWidth = keel.x - port.x;
+        const float starboardWidth = starboard.x - keel.x;
+        const bool vBottom =
+            portWidth > 0.05f &&
+            starboardWidth > 0.05f &&
+            port.y > keel.y - 0.08f &&
+            starboard.y > keel.y - 0.08f;
+        if (!vBottom) {
+            continue;
+        }
+        sections.push_back(PlaningHullSectionGeometry{z, keel, port, starboard});
+    }
+
+    if (sections.size() < 4) {
+        sections.clear();
+    } else if (sections.size() > 13) {
+        // Thirteen stations resolve a 47 ft deep-V at roughly one-metre strip
+        // spacing while keeping the open-water sampling budget bounded.
+        std::vector<PlaningHullSectionGeometry> reduced;
+        reduced.reserve(13);
+        const std::size_t last = sections.size() - 1;
+        for (std::size_t i = 0; i < 13; ++i) {
+            const std::size_t sourceIndex =
+                (i * last + 6) / 12;
+            if (reduced.empty() ||
+                sourceIndex != (i > 0 ? (static_cast<std::size_t>((i - 1) * last + 6) / 12) : last + 1)) {
+                reduced.push_back(sections[sourceIndex]);
+            }
+        }
+        sections = std::move(reduced);
+    }
+    return sections;
+}
+
 } // namespace BoatPhysics

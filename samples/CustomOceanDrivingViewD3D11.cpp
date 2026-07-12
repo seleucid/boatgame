@@ -16,6 +16,7 @@
 #include "BoatPhysics/BoatWaterVfx.h"
 #include "BoatPhysics/CustomOcean.h"
 #include "BoatPhysics/SimpleBoatSimulator.h"
+#include "BoatPhysics/WaveAwareThrottleAssist.h"
 
 #include <algorithm>
 #include <array>
@@ -246,6 +247,18 @@ SceneLighting MakeSceneLighting(CustomOceanPreset preset) {
         lighting.skyZenithColor = Vec3(0.05f, 0.12f, 0.26f);
         lighting.subsurfaceColor = Vec3(0.02f, 0.52f, 0.64f);
         lighting.subsurfaceStrength = 0.18f;
+        break;
+
+    case CustomOceanPreset::ApacheReference:
+        lighting.sunDirection = NormalizeOr(Vec3(-0.31f, 0.66f, 0.68f), Vec3::Up());
+        lighting.sunIntensity = 1.08f;
+        lighting.sunColor = Vec3(0.94f, 0.97f, 1.0f);
+        lighting.specularIntensity = 15.0f;
+        lighting.ambientColor = Vec3(0.18f, 0.26f, 0.32f);
+        lighting.skyHorizonColor = Vec3(0.57f, 0.77f, 0.86f);
+        lighting.skyZenithColor = Vec3(0.04f, 0.22f, 0.56f);
+        lighting.subsurfaceColor = Vec3(0.02f, 0.65f, 0.76f);
+        lighting.subsurfaceStrength = 0.22f;
         break;
 
     case CustomOceanPreset::Still:
@@ -3536,6 +3549,7 @@ private:
     void EmitWaveCrestSpray(float dt);
     void EmitKelvinWakeSplats(float dt);
     void Render();
+    bool SaveBackBufferBmp(const std::filesystem::path& path);
     void BuildOceanVertices();
     bool BuildTerrainMesh();
     bool BuildSurfDomainMesh();
@@ -3642,9 +3656,10 @@ private:
     SimpleBoatSimulator simulator_{preset_.simulatorConfig};
     BoatHydroController hydro_;
     BoatInput input_;
+    WaveAwareThrottleAssist throttleAssist_;
     BoatWaterVfxSystem waterVfx_{MakeCustomOceanBoatWaterVfxProfile()};
-    CustomOceanPreset currentPreset_ = CustomOceanPreset::MiamiModerate;
-    CustomOceanSurface ocean_{MakeCustomOceanProfile(CustomOceanPreset::MiamiModerate)};
+    CustomOceanPreset currentPreset_ = CustomOceanPreset::ApacheReference;
+    CustomOceanSurface ocean_{MakeCustomOceanProfile(CustomOceanPreset::ApacheReference)};
 
     VisualMesh visualMesh_;
     VisualMesh palmMesh_;
@@ -3684,8 +3699,10 @@ private:
     float liveHullAftContact01_ = 0.0f;
     float liveHullMidContact01_ = 0.0f;
     float liveHullForeContact01_ = 0.0f;
+    float sustainedHullOneSeconds_ = 0.0f;
     bool squallDebugView_ = false;
     bool coastlineDebugView_ = false;
+    bool screenshotRequested_ = false;
     std::uint32_t rngState_ = 0xB0475EEDu;
 
     CameraMode cameraMode_ = CameraMode::SideInspect;
@@ -3705,6 +3722,7 @@ private:
     bool keyTrimDown_ = false;
     bool showWorldMap_ = false;
     bool staticWaterlineCalibration_ = false;
+    bool autoThrottleman_ = false;
     int windMode_ = 0;
 
     XMMATRIX worldToClip_ = XMMatrixIdentity();
@@ -3749,7 +3767,12 @@ bool CustomOceanApp::Initialize(HINSTANCE instance) {
     }
 
     hydro_.SetParams(preset_.hydroParams);
-    hydro_.SetHullMesh(MakePlaningMonohullHull(preset_.hullDimensions));
+    HullMesh physicsHull = LoadHullMeshFromObj(
+        AssetRootPath() / "boats" / "meshy_model" / "boat_physics_hull.obj");
+    if (physicsHull.vertices.empty() || physicsHull.indices.empty()) {
+        physicsHull = MakePlaningMonohullHull(preset_.hullDimensions);
+    }
+    hydro_.SetHullMesh(physicsHull);
     visualMesh_ = LoadVisualMesh(
         AssetRootPath() / "boats" / "meshy_model" / "boat_visual_80s_textured.btm");
     if (!visualMesh_.IsValid()) {
@@ -4725,8 +4748,11 @@ bool CustomOceanApp::BuildSurfDomainMesh() {
     const CustomOceanProfile& oceanProfile = ocean_.GetProfile();
     NearShoreWaveProfile nearShoreProfile;
     nearShoreProfile.gravity = oceanProfile.gravity;
+    const bool ownsRouteSurf =
+        oceanProfile.appearance.appearance == CustomOceanAppearance::KeyWestSandFlats ||
+        currentPreset_ == CustomOceanPreset::ApacheReference;
     nearShoreProfile.significantWaveHeight =
-        oceanProfile.appearance.appearance == CustomOceanAppearance::KeyWestSandFlats
+        ownsRouteSurf
             ? std::sqrt(
                   oceanProfile.significantWaveHeight * oceanProfile.significantWaveHeight +
                   oceanProfile.swellHeight * oceanProfile.swellHeight)
@@ -5457,11 +5483,28 @@ const char* CustomOceanApp::WindModeName() const {
 void CustomOceanApp::ResetBoat() {
     RigidBodyState initial = preset_.initialState;
     initial.position = Vec3(0.0f, 0.0f, 0.0f);
+    if (routeMapEnabled_) {
+        // The route island is centered north of the world origin, so (0, 0, 0)
+        // is dry land. Start offshore with enough clear fetch to accelerate into
+        // the reference sea before reaching the near-shore solver's domain.
+        const Vec3 offshoreStart(
+            routeOriginXZ_.x,
+            0.0f,
+            routeOriginXZ_.y - routeSizeMeters_.y * 0.34f);
+        const RouteSampleCpu route = SampleRouteCpu(offshoreStart);
+        if (route.valid &&
+            route.signedShoreDistanceMeters < -250.0f &&
+            route.derivedWaterDepthMeters > 4.0f) {
+            initial.position = offshoreStart;
+        }
+    }
     initial.position.y = ocean_.Sample(initial.position).height + (staticWaterlineCalibration_ ? 0.70f : 0.95f);
     initial.orientation = Quat::Identity();
     initial.linearVelocity = Vec3::Zero();
     initial.angularVelocity = Vec3::Zero();
     simulator_.Reset(initial);
+    hydro_.ResetDynamicState();
+    throttleAssist_.Reset();
     ocean_.WakeBuffer().Reset(initial.position);
     waterVfx_.Reset();
     manualTrimOffset_ = 0.0f;
@@ -5750,6 +5793,52 @@ RenderedHullContact CustomOceanApp::ComputeRenderedHullContact() const {
             basisForward * visualLocal.z;
     };
 
+    const std::vector<PlaningHullSectionGeometry>& sections =
+        hydro_.GetPlaningHullSections();
+    if (sections.size() >= 4) {
+        struct ZoneSum {
+            float contact = 0.0f;
+            int count = 0;
+        };
+        ZoneSum aft;
+        ZoneSum mid;
+        ZoneSum fore;
+        const float minZ = sections.front().localZ;
+        const float maxZ = sections.back().localZ;
+        const float range = std::max(maxZ - minZ, 0.01f);
+        const float visualKeelCorrection =
+            -std::max(hydro_.GetParams().visualPhysicsWaterlineError, 0.0f);
+        const auto pointContact = [&](Vec3 local) {
+            local.y += visualKeelCorrection;
+            const Vec3 world = body.position +
+                basisRight * local.x +
+                basisUp * local.y +
+                basisForward * local.z;
+            const WaterSample sample = ocean_.Sample(world);
+            return SmoothStep(-0.035f, 0.11f, sample.height - world.y);
+        };
+        for (const PlaningHullSectionGeometry& section : sections) {
+            const float keel = pointContact(section.keelLocal);
+            const float port = pointContact(section.portChineLocal);
+            const float starboard = pointContact(section.starboardChineLocal);
+            const float sectionContact =
+                keel * 0.35f + port * 0.325f + starboard * 0.325f;
+            const float fraction = Saturate((section.localZ - minZ) / range);
+            ZoneSum* zone = fraction < 0.34f ? &aft : (fraction < 0.67f ? &mid : &fore);
+            zone->contact += sectionContact;
+            ++zone->count;
+        }
+        const auto average = [](const ZoneSum& zone) {
+            return zone.count > 0 ? Saturate(zone.contact / static_cast<float>(zone.count)) : 0.0f;
+        };
+        RenderedHullContact contact;
+        contact.aft = average(aft);
+        contact.mid = average(mid);
+        contact.fore = average(fore);
+        contact.total = std::max(contact.aft, std::max(contact.mid, contact.fore));
+        return contact;
+    }
+
     const float length = std::max(preset_.hullDimensions.length, 1.0f);
     const float beam = std::max(preset_.hullDimensions.beam, 0.5f);
     const float halfBeam = beam * 0.5f;
@@ -5808,13 +5897,32 @@ void CustomOceanApp::FixedStep() {
     ocean_.WakeBuffer().Recenter(simulator_.GetState().position);
     ocean_.WakeBuffer().Advance(kPhysicsDt, ocean_.GetProfile());
 
-    simulator_.Step(hydro_, input_, kPhysicsDt, ocean_);
+    BoatInput physicsInput = input_;
+    physicsInput.throttle = throttleAssist_.Update(
+        input_.throttle,
+        hydro_.GetLastDebugState(),
+        kPhysicsDt,
+        autoThrottleman_);
+    simulator_.Step(hydro_, physicsInput, kPhysicsDt, ocean_);
     ApplyRouteGrounding(kPhysicsDt);
     const RenderedHullContact hullContact = ComputeRenderedHullContact();
     liveHullContact01_ = hullContact.total;
     liveHullAftContact01_ = hullContact.aft;
     liveHullMidContact01_ = hullContact.mid;
     liveHullForeContact01_ = hullContact.fore;
+    const HydroDebugState& contactDebug = hydro_.GetLastDebugState();
+    const bool highSpeedHullAudit =
+        contactDebug.planingLengthFroude >=
+        std::max(preset_.hydroParams.sprayRootMinimumFroude, 0.70f);
+    const bool hullOneContact =
+        highSpeedHullAudit &&
+        ((liveHullAftContact01_ > 0.72f &&
+          liveHullMidContact01_ > 0.72f &&
+          liveHullForeContact01_ > 0.72f) ||
+         (contactDebug.maximumHullSideImmersion > 0.18f && liveHullContact01_ > 0.80f));
+    sustainedHullOneSeconds_ = hullOneContact
+        ? sustainedHullOneSeconds_ + kPhysicsDt
+        : 0.0f;
     if (!staticWaterlineCalibration_ && !stillWater) {
         UpdateVfx(kPhysicsDt);
         EmitKelvinWakeSplats(kPhysicsDt);
@@ -6855,6 +6963,65 @@ void CustomOceanApp::BuildSprayVertices() {
         addRipplePatchVisual(ripple);
     }
 
+    // Touchdown sheets are coherent ribbons emitted from the moving spray
+    // root. Secondary particles below add breakup and mist; they no longer
+    // have to imply the entire displaced water mass by themselves.
+    for (const BoatSpraySheet& sheet : waterVfx_.GetSpraySheets()) {
+        if (sheet.lifetime <= 0.0f || sheet.age >= sheet.lifetime || sheet.intensity <= 0.01f) {
+            continue;
+        }
+        constexpr int kSheetSegments = 5;
+        if (sprayVertices_.size() + static_cast<std::size_t>(kSheetSegments * 6) > kMaxSprayVertices) {
+            break;
+        }
+
+        const float age01 = Saturate(sheet.age / sheet.lifetime);
+        const float life = 1.0f - age01;
+        const Vec3 path = NormalizeOr(
+            ProjectOnPlane(sheet.pathDirection, Vec3::Up()),
+            Vec3::Forward());
+        const Vec3 side = NormalizeOr(
+            ProjectOnPlane(sheet.sideDirection, Vec3::Up()),
+            Vec3::Right());
+        const Vec3 color =
+            Vec3(0.88f, 0.975f, 1.0f) * (0.86f + 0.14f * sheet.intensity);
+        const Vec3 normal = NormalizeOr(cameraPosition_ - sheet.position, Vec3::Forward());
+
+        std::array<Vec3, kSheetSegments + 1> left{};
+        std::array<Vec3, kSheetSegments + 1> right{};
+        std::array<float, kSheetSegments + 1> alpha{};
+        for (int i = 0; i <= kSheetSegments; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(kSheetSegments);
+            const float arch = std::sin(t * Pi);
+            const Vec3 center =
+                sheet.position +
+                side * (sheet.width * t) -
+                path * (sheet.length * (0.10f * t + 0.45f * t * t)) +
+                Vec3::Up() * (sheet.height * arch * (0.48f + 0.52f * life));
+            const float halfRootLength =
+                sheet.length * (0.22f - 0.13f * t) * (0.72f + 0.28f * life);
+            left[static_cast<std::size_t>(i)] = center - path * halfRootLength;
+            right[static_cast<std::size_t>(i)] = center + path * halfRootLength;
+            alpha[static_cast<std::size_t>(i)] =
+                Saturate(sheet.intensity * life * (0.92f - 0.66f * t));
+        }
+
+        for (int i = 0; i < kSheetSegments; ++i) {
+            const std::size_t a = static_cast<std::size_t>(i);
+            const std::size_t b = static_cast<std::size_t>(i + 1);
+            const float u0 = static_cast<float>(i) / static_cast<float>(kSheetSegments);
+            const float u1 = static_cast<float>(i + 1) / static_cast<float>(kSheetSegments);
+            pushTriangle(
+                left[a], right[a], right[b], normal, color,
+                alpha[a], alpha[a], alpha[b],
+                Vec3(u0, 0.0f, 0.0f), Vec3(u0, 1.0f, 0.0f), Vec3(u1, 1.0f, 0.0f));
+            pushTriangle(
+                left[a], right[b], left[b], normal, color,
+                alpha[a], alpha[b], alpha[b],
+                Vec3(u0, 0.0f, 0.0f), Vec3(u1, 1.0f, 0.0f), Vec3(u1, 0.0f, 0.0f));
+        }
+    }
+
     for (const BoatSprayParticle& particle : waterVfx_.GetSprayParticles()) {
         if (sprayVertices_.size() + 6u > kMaxSprayVertices ||
             particle.lifetime <= 0.0f ||
@@ -7341,7 +7508,80 @@ void CustomOceanApp::Render() {
     context_->VSSetShaderResources(0, 6, nullPostSrvs);
     context_->PSSetShaderResources(0, 6, nullPostSrvs);
 
+    if (screenshotRequested_) {
+        SaveBackBufferBmp(std::filesystem::path("captures") / "HardWaterValidation.bmp");
+        screenshotRequested_ = false;
+    }
     swapChain_->Present(0, 0);
+}
+
+bool CustomOceanApp::SaveBackBufferBmp(const std::filesystem::path& path) {
+    if (!device_ || !context_ || !swapChain_) {
+        return false;
+    }
+
+    ComPtr<ID3D11Texture2D> backBuffer;
+    if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    backBuffer->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging))) {
+        return false;
+    }
+    context_->CopyResource(staging.Get(), backBuffer.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream file(path, std::ios::binary);
+    if (!file.good()) {
+        context_->Unmap(staging.Get(), 0);
+        return false;
+    }
+
+    const std::uint32_t rowBytes = desc.Width * 4u;
+    BITMAPFILEHEADER fileHeader{};
+    BITMAPINFOHEADER infoHeader{};
+    fileHeader.bfType = 0x4D42;
+    fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fileHeader.bfSize = fileHeader.bfOffBits + rowBytes * desc.Height;
+    infoHeader.biSize = sizeof(BITMAPINFOHEADER);
+    infoHeader.biWidth = static_cast<LONG>(desc.Width);
+    infoHeader.biHeight = -static_cast<LONG>(desc.Height);
+    infoHeader.biPlanes = 1;
+    infoHeader.biBitCount = 32;
+    infoHeader.biCompression = BI_RGB;
+    infoHeader.biSizeImage = rowBytes * desc.Height;
+    file.write(reinterpret_cast<const char*>(&fileHeader), sizeof(fileHeader));
+    file.write(reinterpret_cast<const char*>(&infoHeader), sizeof(infoHeader));
+
+    std::vector<std::uint8_t> bgraRow(rowBytes);
+    const auto* pixels = static_cast<const std::uint8_t*>(mapped.pData);
+    for (UINT y = 0; y < desc.Height; ++y) {
+        const std::uint8_t* rgba = pixels + static_cast<std::size_t>(y) * mapped.RowPitch;
+        for (UINT x = 0; x < desc.Width; ++x) {
+            bgraRow[x * 4u + 0u] = rgba[x * 4u + 2u];
+            bgraRow[x * 4u + 1u] = rgba[x * 4u + 1u];
+            bgraRow[x * 4u + 2u] = rgba[x * 4u + 0u];
+            bgraRow[x * 4u + 3u] = 255u;
+        }
+        file.write(reinterpret_cast<const char*>(bgraRow.data()), rowBytes);
+    }
+    context_->Unmap(staging.Get(), 0);
+    return file.good();
 }
 
 void CustomOceanApp::UpdateWindowTitle(float dt) {
@@ -7368,6 +7608,9 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
     const float weight = std::max(body.mass * 9.80665f, 1.0f);
     const float bowImpactToWeight = Length(hydro.bowImpactForce) / weight;
     const float waveSlopeToWeight = Length(hydro.waveSlopeResistanceForce) / weight;
+    const float sectionalToWeight = Length(hydro.sectionalReentryForce) / weight;
+    const char* hullOneStatus =
+        sustainedHullOneSeconds_ > 0.18f ? "HULL1-FAIL" : "HULL-OK";
     const CustomOceanStats stats = ocean_.GetStats();
     const BoatWaterVfxStats& vfxStats = waterVfx_.GetStats();
     const char* presetName =
@@ -7377,7 +7620,9 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
             ? "Calm"
             : currentPreset_ == CustomOceanPreset::Rough
                 ? "Rough"
-                : currentPreset_ == CustomOceanPreset::DeepOcean ? "DeepOcean" : "Miami";
+                : currentPreset_ == CustomOceanPreset::DeepOcean
+                    ? "DeepOcean"
+                    : currentPreset_ == CustomOceanPreset::ApacheReference ? "Apache" : "Miami";
     const char* cameraName =
         cameraMode_ == CameraMode::WakeInspect
             ? " WAKECAM"
@@ -7396,7 +7641,7 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
     std::snprintf(
         title,
         sizeof(title),
-        "ColaCowboy2 Custom Ocean %s %s%s%s%s | %.0f FPS | %.1f kt / %.1f mph | %.1f m/s | pitch %.1f deg %.1f deg/s | wind %s %.0f m/s sea %.1f m swell %.1f m air %.1f aero %.0f N | bow %.2fW e%.2f climb %.2f slope %.2fW | hull %.2f a/m/f %.2f/%.2f/%.2f wet %.2f prop %.2f | foam %.2f flat %.2f disp %.2f | splats %u drop %u surf %zu/%zu | P%zu B %.2f/%.2f C%zu E%zu c%.2f%s%s",
+        "ColaCowboy2 Custom Ocean %s %s%s%s%s | %.0f FPS | %.1f kt / %.1f mph | %.1f m/s | %s %.2fs%s | pitch %.1f deg %.1f deg/s | wind %s %.0f m/s sea %.1f m swell %.1f m air %.1f aero %.0f N | bow %.2fW e%.2f climb %.2f slope %.2fW | hull %.2f a/m/f %.2f/%.2f/%.2f duty %.2f wet %.2f prop %.2f %s %.2fs | keel %.2f/%.2f/%.2f chine %.2f/%.2f root %.2fx%.2f A%.2f q%.0fk Cp%.2f ma%.0f F%.1fW pen%.2f J%.2f | foam %.2f flat %.2f disp %.2f | splats %u drop %u surf %zu/%zu | P%zu S%zu B %.2f/%.2f C%zu E%zu c%.2f%s%s",
         kCoastLookDevTag,
         presetName,
         appearanceName,
@@ -7406,6 +7651,9 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
         speed * 1.94384f,
         speed * 2.23694f,
         speed,
+        HydroRidePhaseName(hydro.ridePhase),
+        hydro.ridePhaseTime,
+        autoThrottleman_ ? " AUTO-T" : "",
         pitchDegrees,
         pitchRateDegrees,
         WindModeName(),
@@ -7422,8 +7670,25 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
         liveHullAftContact01_,
         liveHullMidContact01_,
         liveHullForeContact01_,
+        hydro.contactDutyCycle,
         hydro.submergedArea,
         hydro.propellerSubmersion,
+        hullOneStatus,
+        sustainedHullOneSeconds_,
+        hydro.aftKeelDepth,
+        hydro.midKeelDepth,
+        hydro.foreKeelDepth,
+        hydro.portChineClearance,
+        hydro.starboardChineClearance,
+        hydro.sprayRootWettedBeam,
+        hydro.sprayRootWettedLength,
+        hydro.sprayRootProjectedArea,
+        hydro.planingDynamicPressure / 1000.0f,
+        hydro.planingPressureCoefficient,
+        hydro.sectionalAddedMass,
+        sectionalToWeight,
+        hydro.touchdownPenetrationBeforePeak,
+        hydro.touchdownNormalMomentumClosure,
         stats.maxWakeFoam,
         stats.maxWakeFlatten,
         stats.maxWakeDisplacement,
@@ -7432,6 +7697,7 @@ void CustomOceanApp::UpdateWindowTitle(float dt) {
         surfDomainVertices_.size(),
         surfDomainIndices_.size(),
         palmInstances_.size(),
+        waterVfx_.GetSpraySheets().size(),
         vfxStats.portImpactBurstEnergy,
         vfxStats.starboardImpactBurstEnergy,
         vfxStats.activeChineSprayParticleCount,
@@ -7530,6 +7796,12 @@ LRESULT CustomOceanApp::WndProc(UINT message, WPARAM wparam, LPARAM lparam) {
                 ResetBoat();
             }
             return 0;
+        case 'T':
+            if (pressed && ((lparam & (1u << 30)) == 0)) {
+                autoThrottleman_ = !autoThrottleman_;
+                throttleAssist_.Reset(input_.throttle);
+            }
+            return 0;
         case '1':
             if (pressed) {
                 ApplyPreset(CustomOceanPreset::Calm);
@@ -7553,6 +7825,11 @@ LRESULT CustomOceanApp::WndProc(UINT message, WPARAM wparam, LPARAM lparam) {
         case '5':
             if (pressed) {
                 ApplyPreset(CustomOceanPreset::Still);
+            }
+            return 0;
+        case '6':
+            if (pressed) {
+                ApplyPreset(CustomOceanPreset::ApacheReference);
             }
             return 0;
         case '7':
@@ -7583,6 +7860,11 @@ LRESULT CustomOceanApp::WndProc(UINT message, WPARAM wparam, LPARAM lparam) {
         case VK_F11:
             if (pressed && ((lparam & (1u << 30)) == 0)) {
                 waterVfx_.TriggerDebugImpactBurst(0.95f, 0.35f);
+            }
+            return 0;
+        case VK_F12:
+            if (pressed && ((lparam & (1u << 30)) == 0)) {
+                screenshotRequested_ = true;
             }
             return 0;
         case VK_ESCAPE:

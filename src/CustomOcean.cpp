@@ -212,6 +212,43 @@ CustomOceanProfile MakeCustomOceanProfile(CustomOceanPreset preset) {
         profile.appearance.glintStrength = 2.35f;
         break;
 
+    case CustomOceanPreset::ApacheReference:
+        // Deterministic offshore chop matched to the 41 ft Apache reference run:
+        // modest significant height, dense short-period energy, and a low crossing swell.
+        profile.seed = 4141u;
+        profile.windSpeed = 10.5f;
+        profile.windDirection = Vec3(0.12f, 0.0f, 1.0f);
+        profile.significantWaveHeight = 0.78f;
+        profile.amplitudeScale = 1.0f;
+        profile.chopScale = 0.78f;
+        profile.crestSharpness = 0.48f;
+        profile.swellHeight = 0.30f;
+        profile.swellWavelength = 44.0f;
+        profile.swellDirection = Vec3(-0.24f, 0.0f, 1.0f);
+        profile.swellComponentCount = 4;
+        profile.swellDirectionalSpreadDegrees = 7.0f;
+        profile.swellSteepness = 0.58f;
+        profile.swellCrestSharpness = 0.16f;
+        profile.physicsComponentCount = 32;
+        profile.whitecapSlopeStart = 0.12f;
+        profile.whitecapSlopeFull = 0.32f;
+        profile.whitecapHeightStart = 0.045f;
+        profile.whitecapHeightFull = 0.22f;
+        profile.wakeDomainMeters = 220.0f;
+        profile.wakeDisplacementDecaySeconds = 5.2f;
+        profile.wakeFoamDecaySeconds = 7.2f;
+        profile.wakeFlattenDecaySeconds = 3.8f;
+        profile.wakeTurbulenceDecaySeconds = 2.4f;
+        profile.appearance.appearance = CustomOceanAppearance::OpenOcean;
+        profile.appearance.shallowWaterColor = Vec3(0.070f, 0.500f, 0.650f);
+        profile.appearance.deepWaterColor = Vec3(0.006f, 0.110f, 0.235f);
+        profile.appearance.shallowSandColor = Vec3(0.18f, 0.28f, 0.32f);
+        profile.appearance.seagrassColor = Vec3(0.010f, 0.065f, 0.080f);
+        profile.appearance.clarityMeters = 24.0f;
+        profile.appearance.seagrassCoverage = 0.0f;
+        profile.appearance.glintStrength = 1.55f;
+        break;
+
     case CustomOceanPreset::MiamiModerate:
     default:
         profile.seed = 811u;

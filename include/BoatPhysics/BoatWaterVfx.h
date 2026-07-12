@@ -62,6 +62,7 @@ struct BoatWaterVfxProfile {
 
     std::size_t maxFoamPatches = 384;
     std::size_t maxSprayParticles = 512;
+    std::size_t maxSpraySheets = 48;
     std::size_t maxRipplePatches = 192;
     std::size_t maxFrameCommands = 256;
 
@@ -96,6 +97,20 @@ struct BoatSprayParticle {
     float radius = 0.18f;
     float intensity = 1.0f;
     BoatWaterEffectKind kind = BoatWaterEffectKind::RunningSurface;
+};
+
+struct BoatSpraySheet {
+    Vec3 position = Vec3::Zero();
+    Vec3 velocity = Vec3::Zero();
+    Vec3 pathDirection = Vec3::Forward();
+    Vec3 sideDirection = Vec3::Right();
+    float age = 0.0f;
+    float lifetime = 0.65f;
+    float length = 2.0f;
+    float width = 1.0f;
+    float height = 1.0f;
+    float intensity = 1.0f;
+    BoatWaterEffectKind kind = BoatWaterEffectKind::Entry;
 };
 
 struct BoatRipplePatch {
@@ -147,6 +162,7 @@ struct BoatWaterVfxStats {
     BoatWaterVfxLod lod = BoatWaterVfxLod::Disabled;
     std::size_t activeFoamPatchCount = 0;
     std::size_t activeSprayParticleCount = 0;
+    std::size_t activeSpraySheetCount = 0;
     std::size_t activeRipplePatchCount = 0;
     std::size_t foamSplatCommandCount = 0;
     std::size_t disturbanceCommandCount = 0;
@@ -155,6 +171,7 @@ struct BoatWaterVfxStats {
     std::size_t waterSampleCount = 0;
     std::size_t emittedFoamPatches = 0;
     std::size_t emittedSprayParticles = 0;
+    std::size_t emittedSpraySheets = 0;
     std::size_t emittedRipplePatches = 0;
     std::size_t emittedFoamSplats = 0;
     std::size_t emittedDisturbances = 0;
@@ -163,6 +180,7 @@ struct BoatWaterVfxStats {
     std::size_t activeEntrySprayParticleCount = 0;
     std::size_t droppedFoamPatches = 0;
     std::size_t droppedSprayParticles = 0;
+    std::size_t droppedSpraySheets = 0;
     std::size_t droppedRipplePatches = 0;
     std::size_t droppedFrameCommands = 0;
     float budgetPressure = 0.0f;
@@ -200,6 +218,7 @@ public:
 
     const std::vector<BoatFoamPatch>& GetFoamPatches() const { return foamPatches_; }
     const std::vector<BoatSprayParticle>& GetSprayParticles() const { return sprayParticles_; }
+    const std::vector<BoatSpraySheet>& GetSpraySheets() const { return spraySheets_; }
     const std::vector<BoatRipplePatch>& GetRipplePatches() const { return ripplePatches_; }
     const std::vector<BoatWaterFoamSplat>& GetFoamSplats() const { return foamSplats_; }
     const std::vector<BoatWaterDisturbanceImpulse>& GetDisturbanceImpulses() const { return disturbances_; }
@@ -223,6 +242,7 @@ private:
 
     void AddFoamPatch(const BoatFoamPatch& patch);
     void AddSprayParticle(const BoatSprayParticle& particle);
+    void AddSpraySheet(const BoatSpraySheet& sheet);
     void AddRipplePatch(const BoatRipplePatch& patch);
     void AddFoamSplat(const BoatWaterFoamSplat& splat);
     void AddDisturbance(const BoatWaterDisturbanceImpulse& impulse);
@@ -240,6 +260,7 @@ private:
     BoatWaterVfxProfile profile_;
     std::vector<BoatFoamPatch> foamPatches_;
     std::vector<BoatSprayParticle> sprayParticles_;
+    std::vector<BoatSpraySheet> spraySheets_;
     std::vector<BoatRipplePatch> ripplePatches_;
     std::vector<BoatWaterFoamSplat> foamSplats_;
     std::vector<BoatWaterDisturbanceImpulse> disturbances_;
