@@ -69,6 +69,26 @@ float RunningSpeed(const HydroDebugState& hydro) {
     return std::max(hydro.speedThroughWater, hydro.speed);
 }
 
+float HullContact(const BoatWaterVfxInput& input) {
+    return input.hullContact.valid
+        ? Saturate(input.hullContact.total)
+        : (input.hydro->submergedArea > kTiny ? 1.0f : 0.0f);
+}
+
+float AftContact(const BoatWaterVfxInput& input) {
+    return input.hullContact.valid ? Saturate(input.hullContact.aft) : HullContact(input);
+}
+
+float SideContact(const BoatWaterVfxInput& input, float side) {
+    return input.hullContact.valid
+        ? Saturate(side < 0.0f ? input.hullContact.port : input.hullContact.starboard)
+        : HullContact(input);
+}
+
+Vec3 SideRoot(const BoatWaterVfxInput& input, float side) {
+    return side < 0.0f ? input.hullContact.portRootWorld : input.hullContact.starboardRootWorld;
+}
+
 Vec3 WaterSurfacePoint(
     const IWaterSurface& water,
     const Vec3& position,
@@ -100,6 +120,9 @@ BoatWaterVfxSystem::BoatWaterVfxSystem(const BoatWaterVfxProfile& profile)
 }
 
 void BoatWaterVfxSystem::SetProfile(const BoatWaterVfxProfile& profile) {
+    if (profile_.runningFoamEmissionHz != profile.runningFoamEmissionHz) {
+        runningFoamEmissionRemainder_ = 0.0f;
+    }
     profile_ = profile;
     ReserveForProfile();
 
@@ -131,6 +154,7 @@ void BoatWaterVfxSystem::Reset() {
     stats_ = BoatWaterVfxStats{};
     previousProbeDepths_.fill(0.0f);
     previousProbeValid_.fill(0u);
+    previousProbePositions_.fill(Vec3::Zero());
     hasLastFallbackRippleStern_ = false;
     lastFallbackRippleStern_ = Vec3::Zero();
     previousSlammingMagnitude_ = 0.0f;
@@ -140,6 +164,7 @@ void BoatWaterVfxSystem::Reset() {
     starboardImpactBurstEnergy_ = 0.0f;
     forcedImpactBurstTimer_ = 0.0f;
     forcedImpactBurstIntensity_ = 0.0f;
+    runningFoamEmissionRemainder_ = 0.0f;
     rngState_ = 0xA511E9B3u;
 }
 
@@ -202,9 +227,26 @@ void BoatWaterVfxSystem::AgePersistentState(const BoatWaterVfxInput& input, floa
     }
 
     for (BoatFoamPatch& patch : foamPatches_) {
+        const float previousAge = patch.age;
         patch.age += dt;
-        patch.position += patch.velocity * dt;
+        const Vec3 waterVelocity = HorizontalWaterVelocity(*input.water, patch.position, stats_.waterSampleCount);
+        // Deposited foam belongs to the water. Retain the initial ejection
+        // briefly, then follow the local current rather than a frozen birth
+        // velocity or the boat's current pose.
+        constexpr float relaxationRate = 1.8f;
+        const float velocityDecay = std::exp(-relaxationRate * dt);
+        const Vec3 relativeVelocity = patch.velocity - waterVelocity;
+        patch.position += waterVelocity * dt + relativeVelocity * ((1.0f - velocityDecay) / relaxationRate);
+        patch.velocity = waterVelocity + relativeVelocity * velocityDecay;
         patch.position = WaterSurfacePoint(*input.water, patch.position, stats_.waterSampleCount);
+
+        // A finite 24 cm spread over the patch's life opens the dense birth
+        // footprint. Dilute its density as its area grows instead of making
+        // an ever larger patch with unchanged white opacity.
+        const float previousRadius = std::max(patch.radius, 0.01f);
+        patch.radius = previousRadius + 0.24f *
+            (std::exp(-previousAge * 0.9f) - std::exp(-patch.age * 0.9f));
+        patch.intensity *= (previousRadius * previousRadius) / (patch.radius * patch.radius);
     }
     foamPatches_.erase(
         std::remove_if(
@@ -283,6 +325,13 @@ float BoatWaterVfxSystem::RandomSigned() {
 }
 
 void BoatWaterVfxSystem::AddFoamPatch(const BoatFoamPatch& patch) {
+    if (profile_.gridOwnsWakeFoam &&
+        (patch.kind == BoatWaterEffectKind::RunningSurface ||
+         patch.kind == BoatWaterEffectKind::WakeArm ||
+         patch.kind == BoatWaterEffectKind::SternWave ||
+         patch.kind == BoatWaterEffectKind::Propeller)) {
+        return;
+    }
     if (profile_.maxFoamPatches == 0 || foamPatches_.size() >= profile_.maxFoamPatches) {
         ++stats_.droppedFoamPatches;
         return;
@@ -359,7 +408,8 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
     const RigidBodyState& body = *input.body;
     const HydroDebugState& hydro = *input.hydro;
     const IWaterSurface& water = *input.water;
-    if (!FeatureInRange(profile_.dynamicFoam, stats_.distanceToCamera)) {
+    if (!FeatureInRange(profile_.dynamicFoam, stats_.distanceToCamera) || HullContact(input) <= 0.01f) {
+        runningFoamEmissionRemainder_ = 0.0f;
         return;
     }
 
@@ -385,8 +435,40 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
         (speedFoam * 0.62f + planingFoam * 0.48f + turnFoam * 0.24f + slamFoam * 0.38f + railFoam * 0.34f) *
         profile_.dynamicFoam.scale);
     if (foamIntensity <= 0.035f) {
+        runningFoamEmissionRemainder_ = 0.0f;
         return;
     }
+
+    int foamBirthSteps = 1;
+    float foamBirthPeriod = 0.0f;
+    if (profile_.runningFoamEmissionHz > 0.0f) {
+        const float frequency = Clamp(profile_.runningFoamEmissionHz, 0.1f, 120.0f);
+        foamBirthPeriod = 1.0f / frequency;
+        runningFoamEmissionRemainder_ += SafeDt(input.fixedDt);
+        foamBirthSteps = std::min(16, static_cast<int>(
+            std::floor(runningFoamEmissionRemainder_ * frequency + 1.0e-5f)));
+        runningFoamEmissionRemainder_ = std::max(
+            runningFoamEmissionRemainder_ - static_cast<float>(foamBirthSteps) * foamBirthPeriod,
+            0.0f);
+    }
+    const auto addRunningFoam = [&](const BoatFoamPatch& source) {
+        for (int birth = 0; birth < foamBirthSteps; ++birth) {
+            BoatFoamPatch patch = source;
+            // Keep the remaining fraction across steps. Catch-up births are
+            // distributed along the source's within-step travel, bounded by
+            // SafeDt, instead of piling all of them at the current hull pose.
+            const float birthAge = foamBirthPeriod > 0.0f
+                ? runningFoamEmissionRemainder_ +
+                    static_cast<float>(foamBirthSteps - 1 - birth) * foamBirthPeriod
+                : 0.0f;
+            patch.position += (patch.velocity - body.linearVelocity) * birthAge;
+            if (birthAge > 0.0f) {
+                patch.position = WaterSurfacePoint(water, patch.position, stats_.waterSampleCount);
+            }
+            patch.age = birthAge;
+            AddFoamPatch(patch);
+        }
+    };
 
     const float hullLength = std::max(input.hullLength, 0.1f);
     const float halfBeam = std::max(input.beam * 0.5f, 0.1f);
@@ -396,16 +478,20 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
     const float deepVBlend = SmoothStep(12.0f, 26.0f, input.params->deadriseDegrees);
     const Vec3 waterVelocity = HorizontalWaterVelocity(water, body.position, stats_.waterSampleCount);
     const Vec3 foamVelocity = waterVelocity - pathDirection * (0.18f + 0.34f * speedFoam);
-    Vec3 transom = body.position - forward * (hullLength * 0.58f);
+    const float aftContact = AftContact(input);
+    Vec3 transom = input.hullContact.valid
+        ? input.hullContact.sternPositionWorld
+        : body.position - forward * (hullLength * 0.58f);
     transom = WaterSurfacePoint(water, transom, stats_.waterSampleCount);
 
-    const int transomCount = lod == BoatWaterVfxLod::Near
-        ? 3
-        : 1;
+    const int transomCount = aftContact <= 0.01f ? 0 : (lod == BoatWaterVfxLod::Near ? 3 : 1);
     for (int i = 0; i < transomCount; ++i) {
         const float side = i == 0
             ? RandomSigned() * 0.18f
             : (i == 1 ? -1.0f : 1.0f) * (0.42f + 0.34f * Random01());
+        if (input.hullContact.valid && i != 0 && SideContact(input, side) <= 0.01f) {
+            continue;
+        }
         const float sequence = static_cast<float>(i);
         Vec3 p =
             transom +
@@ -419,9 +505,9 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
         patch.position = p;
         patch.velocity = foamVelocity + pathRight * side * (centerPatch ? 0.06f : 0.24f + turnFoam * 0.18f);
         patch.direction = centerPatch
-            ? pathDirection
-            : NormalizeOr(pathDirection + pathRight * side * (0.28f + speedFoam * 0.12f), pathDirection);
-        patch.intensity = foamIntensity *
+            ? -pathDirection
+            : NormalizeOr(-pathDirection + pathRight * side * (0.28f + speedFoam * 0.12f), -pathDirection);
+        patch.intensity = foamIntensity * aftContact *
             (centerPatch ? (0.26f + 0.08f * Random01()) : (0.70f + 0.20f * Random01()));
         patch.radius = Clamp(
             input.beam *
@@ -437,7 +523,7 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
         patch.kind = (!centerPatch && (planingBlend > 0.32f || railFoam > 0.08f))
             ? BoatWaterEffectKind::Chine
             : BoatWaterEffectKind::RunningSurface;
-        AddFoamPatch(patch);
+        addRunningFoam(patch);
 
         if (FeatureInRange(profile_.dynamicFoam, stats_.distanceToCamera)) {
             AddFoamSplat(BoatWaterFoamSplat{
@@ -454,9 +540,15 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
     if (lod == BoatWaterVfxLod::Near && (speedFoam > 0.25f || turnFoam > 0.10f) && planingBlend > 0.14f) {
         for (int sideIndex = 0; sideIndex < 2; ++sideIndex) {
             const float side = sideIndex == 0 ? -1.0f : 1.0f;
+            const float sideContact = SideContact(input, side);
+            if (sideContact <= 0.01f) {
+                continue;
+            }
             const int chineCount = 1 + static_cast<int>(foamIntensity * (0.65f + planingBlend * 0.75f));
             for (int i = 0; i < chineCount; ++i) {
-                Vec3 p =
+                Vec3 p = input.hullContact.valid
+                    ? SideRoot(input, side)
+                    :
                     transom +
                     forward * ((0.45f + static_cast<float>(i) * 0.48f + Random01() * 0.36f) * hullScale) -
                     pathDirection * (0.16f + Random01() * 0.42f) +
@@ -467,14 +559,24 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
                 patch.position = p;
                 patch.velocity = foamVelocity + right * side * (0.18f + turnFoam * 0.48f + deepVBlend * 0.16f);
                 patch.direction = NormalizeOr(-pathDirection + right * side * (0.34f + turnFoam * 0.26f), -pathDirection);
-                patch.intensity = Saturate(foamIntensity * (0.42f + planingBlend * 0.28f + turnFoam * 0.52f + speedFoam * 0.14f));
+                patch.intensity = Saturate(foamIntensity * sideContact * (0.42f + planingBlend * 0.28f + turnFoam * 0.52f + speedFoam * 0.14f));
                 patch.radius = Clamp(input.beam * (0.07f + foamIntensity * 0.13f + deepVBlend * 0.025f), 0.16f, 0.62f);
                 patch.stretch =
                     (1.35f + speedFoam * (1.85f + planingBlend * 0.58f) + Random01() * 0.50f) *
                     (0.84f + hullScale * 0.16f);
                 patch.lifetime = 1.10f + 1.45f * patch.intensity;
                 patch.kind = BoatWaterEffectKind::Chine;
-                AddFoamPatch(patch);
+                if (input.hullContact.valid) {
+                    // Birth at a compact wet chine root. The footprint's
+                    // leading edge stays at that root rather than extending
+                    // a long symmetric white ellipse under the dry bow.
+                    patch.radius *= 0.55f;
+                    patch.stretch = 1.15f + speedFoam * 0.75f;
+                    p += patch.direction * (patch.radius * patch.stretch * 1.20f);
+                    p = WaterSurfacePoint(water, p, stats_.waterSampleCount);
+                    patch.position = p;
+                }
+                addRunningFoam(patch);
 
                 AddFoamSplat(BoatWaterFoamSplat{
                     p,
@@ -488,7 +590,7 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
         }
     }
 
-    if (speedFoam > 0.28f && (lod == BoatWaterVfxLod::Near || lod == BoatWaterVfxLod::Mid)) {
+    if (aftContact > 0.01f && speedFoam > 0.28f && (lod == BoatWaterVfxLod::Near || lod == BoatWaterVfxLod::Mid)) {
         const float kelvinAngle = std::asin(1.0f / 3.0f);
         const int armCount = lod == BoatWaterVfxLod::Near ? 2 : 1;
         for (int sideIndex = 0; sideIndex < 2; ++sideIndex) {
@@ -511,12 +613,12 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
                 patch.position = p;
                 patch.velocity = waterVelocity + diverging * (0.08f + speedFoam * 0.16f);
                 patch.direction = diverging;
-                patch.intensity = Saturate(foamIntensity * (0.34f + speedFoam * 0.34f + planingFoam * 0.22f + displacementBlend * 0.08f));
+                patch.intensity = Saturate(foamIntensity * aftContact * (0.34f + speedFoam * 0.34f + planingFoam * 0.22f + displacementBlend * 0.08f));
                 patch.radius = Clamp(input.beam * (0.09f + patch.intensity * 0.16f), 0.20f, 0.76f);
                 patch.stretch = (4.2f + speedFoam * 3.2f + Random01() * 1.0f) * (0.82f + hullScale * 0.18f);
                 patch.lifetime = 2.60f + speedFoam * 2.00f + patch.intensity * 1.00f + (hullScale - 1.0f) * 0.55f;
                 patch.kind = BoatWaterEffectKind::WakeArm;
-                AddFoamPatch(patch);
+                addRunningFoam(patch);
 
                 AddFoamSplat(BoatWaterFoamSplat{
                     p,
@@ -530,7 +632,7 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
         }
     }
 
-    if (speedFoam > 0.18f && (lod == BoatWaterVfxLod::Near || lod == BoatWaterVfxLod::Mid)) {
+    if (aftContact > 0.01f && speedFoam > 0.18f && (lod == BoatWaterVfxLod::Near || lod == BoatWaterVfxLod::Mid)) {
         const float sternWaveBlend = Saturate((0.45f + displacementBlend * 0.55f + planingBlend * 0.08f) * (0.78f + broadHullBlend * 0.40f));
         if (sternWaveBlend > 0.18f) {
             const int waveCount = 1;
@@ -545,18 +647,18 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
                 patch.position = p;
                 patch.velocity = waterVelocity - pathDirection * (0.05f + speedFoam * 0.10f);
                 patch.direction = pathRight;
-                patch.intensity = Saturate(foamIntensity * sternWaveBlend * (0.30f + 0.22f * Random01()));
+                patch.intensity = Saturate(foamIntensity * aftContact * sternWaveBlend * (0.30f + 0.22f * Random01()));
                 patch.radius = Clamp(input.beam * (0.24f + sternWaveBlend * 0.24f), 0.36f, 1.70f);
                 patch.stretch = Clamp(1.7f + hullScale * 0.92f + broadHullBlend * 1.35f, 1.6f, 4.8f);
                 patch.lifetime = 1.80f + hullScale * 0.65f + displacementBlend * 0.95f + planingBlend * 0.35f;
                 patch.kind = BoatWaterEffectKind::SternWave;
-                AddFoamPatch(patch);
+                addRunningFoam(patch);
 
                 AddFoamSplat(BoatWaterFoamSplat{
                     p,
-                    patch.direction,
-                    patch.radius,
-                    patch.stretch,
+                    -pathDirection,
+                    patch.radius * patch.stretch,
+                    1.0f / patch.stretch,
                     patch.intensity,
                     patch.lifetime,
                     BoatWaterEffectKind::SternWave});
@@ -573,7 +675,13 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
         const int count = std::min(7, 2 + static_cast<int>(sprayIntensity * 5.0f));
         for (int i = 0; i < count; ++i) {
             const float side = (i % 2 == 0 ? -1.0f : 1.0f);
-            Vec3 p =
+            const float sideContact = SideContact(input, side);
+            if (sideContact <= 0.01f) {
+                continue;
+            }
+            Vec3 p = input.hullContact.valid
+                ? SideRoot(input, side)
+                :
                 transom +
                 forward * ((0.20f + Random01() * 1.35f) * hullScale) -
                 pathDirection * (0.08f + Random01() * 0.55f) +
@@ -589,25 +697,31 @@ void BoatWaterVfxSystem::EmitRunningSurface(const BoatWaterVfxInput& input, Boat
                 Vec3::Up() * (0.34f + Random01() * 1.05f * sprayIntensity);
             particle.lifetime = 0.34f + 0.52f * Random01();
             particle.radius = 0.20f + 0.46f * sprayIntensity;
-            particle.intensity = sprayIntensity * 0.62f;
+            particle.intensity = sprayIntensity * sideContact * 0.62f;
             particle.kind = BoatWaterEffectKind::RunningSurface;
             AddSprayParticle(particle);
         }
     }
 
     if (FeatureInRange(profile_.dynamicDisturbance, stats_.distanceToCamera)) {
-        AddDisturbance(BoatWaterDisturbanceImpulse{
-            transom,
-            std::max(input.beam * (0.72f + foamIntensity * 0.45f), 0.55f),
-            0.032f + foamIntensity * 0.085f,
-            BoatWaterEffectKind::RunningSurface});
+        if (aftContact > 0.01f) {
+            AddDisturbance(BoatWaterDisturbanceImpulse{
+                transom,
+                std::max(input.beam * (0.72f + foamIntensity * 0.45f), 0.55f),
+                (0.032f + foamIntensity * 0.085f) * aftContact,
+                BoatWaterEffectKind::RunningSurface});
+        }
         if (lod == BoatWaterVfxLod::Near) {
             for (int sideIndex = 0; sideIndex < 2; ++sideIndex) {
                 const float side = sideIndex == 0 ? -1.0f : 1.0f;
+                const float sideContact = SideContact(input, side);
+                if (sideContact <= 0.01f) {
+                    continue;
+                }
                 AddDisturbance(BoatWaterDisturbanceImpulse{
-                    transom + right * side * (halfBeam * 0.64f) + forward * 0.55f,
+                    input.hullContact.valid ? SideRoot(input, side) : transom + right * side * (halfBeam * 0.64f) + forward * 0.55f,
                     std::max(input.beam * (0.38f + foamIntensity * 0.25f), 0.40f),
-                    0.020f + foamIntensity * 0.050f,
+                    (0.020f + foamIntensity * 0.050f) * sideContact,
                     BoatWaterEffectKind::RunningSurface});
             }
         }
@@ -664,6 +778,15 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
     contact01 += (0.72f - contact01) * impactContactBlend;
     contact01 += 0.06f * trimLoad;
     contact01 = Clamp(contact01, 0.18f, 0.78f);
+    if (input.hullContact.valid) {
+        const float sideWeight = input.hullContact.port + input.hullContact.starboard;
+        if (sideWeight > 0.01f) {
+            const Vec3 root =
+                (input.hullContact.portRootWorld * input.hullContact.port +
+                 input.hullContact.starboardRootWorld * input.hullContact.starboard) / sideWeight;
+            contact01 = Saturate(0.5f + Dot(root - body.position, forward) / hullLength);
+        }
+    }
     smoothedImpactContact01_ +=
         (contact01 - smoothedImpactContact01_) * (1.0f - std::exp(-10.0f * dt));
 
@@ -671,8 +794,8 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
         hydro.waveLateralSlope * 2.6f + hydro.slipAngleDegrees / 24.0f,
         -0.55f,
         0.55f);
-    const float incomingPort = Saturate(impactEnergy * (1.0f - sideBias * 0.85f));
-    const float incomingStarboard = Saturate(impactEnergy * (1.0f + sideBias * 0.85f));
+    const float incomingPort = Saturate(impactEnergy * (1.0f - sideBias * 0.85f) * SideContact(input, -1.0f));
+    const float incomingStarboard = Saturate(impactEnergy * (1.0f + sideBias * 0.85f) * SideContact(input, 1.0f));
     const float decay = std::exp(-9.0f * dt);
     portImpactBurstEnergy_ = std::max(portImpactBurstEnergy_ * decay, incomingPort);
     starboardImpactBurstEnergy_ = std::max(starboardImpactBurstEnergy_ * decay, incomingStarboard);
@@ -689,11 +812,14 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
     const float lodScale = lod == BoatWaterVfxLod::Near ? 1.0f : 0.42f;
 
     const auto emitSide = [&](float sideSign, float sideEnergy) {
-        if (sideEnergy <= 0.04f) {
+        if (sideEnergy <= 0.04f || SideContact(input, sideSign) <= 0.01f) {
             return;
         }
 
         const Vec3 sideOut = right * sideSign;
+        const Vec3 sourceRoot = input.hullContact.valid
+            ? SideRoot(input, sideSign)
+            : stationCenter + sideOut * (beam * (0.43f + sideEnergy * 0.06f));
         const int chineCount = std::min(24, std::max(2, static_cast<int>((4.0f + sideEnergy * 18.0f) * lodScale)));
         const int entryCount = std::min(16, std::max(1, static_cast<int>((2.0f + sideEnergy * 11.0f) * lodScale)));
         const float sheetRadius = 0.16f + sideEnergy * 0.44f;
@@ -702,7 +828,9 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
         const float lateralBase = beam * (0.43f + sideEnergy * 0.06f);
 
         for (int i = 0; i < chineCount; ++i) {
-            Vec3 p =
+            Vec3 p = input.hullContact.valid
+                ? sourceRoot + sideOut * (Random01() * beam * 0.025f) - pathDirection * (Random01() * 0.12f)
+                :
                 stationCenter +
                 sideOut * (lateralBase + Random01() * beam * 0.10f) +
                 forward * (RandomSigned() * forwardJitter) -
@@ -713,7 +841,7 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
             BoatSprayParticle particle;
             particle.position = p + Vec3::Up() * (0.06f + Random01() * 0.12f);
             particle.velocity =
-                waterVelocity * 0.28f +
+                waterVelocity +
                 sideOut * (speed * (0.24f + sideEnergy * 0.13f) + 4.0f + sideEnergy * 8.0f) +
                 pathDirection * (speed * (0.035f + sideEnergy * 0.045f)) +
                 Vec3::Up() * (1.25f + sideEnergy * 5.4f + Random01() * 1.2f);
@@ -725,7 +853,9 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
         }
 
         for (int i = 0; i < entryCount; ++i) {
-            Vec3 p =
+            Vec3 p = input.hullContact.valid
+                ? sourceRoot + sideOut * (Random01() * beam * 0.04f) - pathDirection * (Random01() * 0.18f)
+                :
                 stationCenter +
                 sideOut * (lateralBase * (0.90f + Random01() * 0.32f)) +
                 forward * (RandomSigned() * forwardJitter * 1.25f) -
@@ -736,7 +866,7 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
             BoatSprayParticle particle;
             particle.position = p + Vec3::Up() * (0.10f + Random01() * 0.22f);
             particle.velocity =
-                waterVelocity * 0.18f +
+                waterVelocity +
                 sideOut * (speed * (0.14f + sideEnergy * 0.08f) + 2.2f + sideEnergy * 4.2f) +
                 pathDirection * (speed * 0.018f) +
                 Vec3::Up() * (2.0f + sideEnergy * 6.4f + Random01() * 1.8f);
@@ -750,7 +880,7 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
         if (FeatureInRange(profile_.dynamicFoam, stats_.distanceToCamera)) {
             const Vec3 foamPoint = WaterSurfacePoint(
                 water,
-                stationCenter + sideOut * lateralBase - pathDirection * (0.18f + sideEnergy * 0.42f),
+                sourceRoot - pathDirection * (0.18f + sideEnergy * 0.42f),
                 stats_.waterSampleCount,
                 0.030f);
             AddFoamSplat(BoatWaterFoamSplat{
@@ -765,7 +895,7 @@ void BoatWaterVfxSystem::EmitImpactBurst(const BoatWaterVfxInput& input, BoatWat
         if (FeatureInRange(profile_.dynamicDisturbance, stats_.distanceToCamera)) {
             const Vec3 disturbancePoint = WaterSurfacePoint(
                 water,
-                stationCenter + sideOut * lateralBase,
+                sourceRoot,
                 stats_.waterSampleCount,
                 0.0f);
             AddDisturbance(BoatWaterDisturbanceImpulse{
@@ -789,8 +919,15 @@ void BoatWaterVfxSystem::EmitBowImpact(const BoatWaterVfxInput& input, BoatWater
     const HydroDebugState& hydro = *input.hydro;
     const BoatHydroParams& params = *input.params;
     const IWaterSurface& water = *input.water;
-    const BowImpactVisualCue cue =
+    BowImpactVisualCue cue =
         ComputeBowImpactVisualCue(body, hydro, params, input.hullLength);
+    const float foreContact = input.hullContact.valid ? Saturate(input.hullContact.fore) : HullContact(input);
+    cue.intensity *= foreContact;
+    cue.surfaceFoamIntensity *= foreContact;
+    cue.airborneSprayIntensity *= foreContact;
+    if (input.hullContact.valid) {
+        cue.originWorld = input.hullContact.bowPositionWorld;
+    }
     const float intensity = Saturate(cue.intensity * profile_.bow.scale);
     if (intensity <= 0.025f) {
         return;
@@ -844,10 +981,10 @@ void BoatWaterVfxSystem::EmitBowImpact(const BoatWaterVfxInput& input, BoatWater
         const int sprayCount = std::min(9, 1 + static_cast<int>(cue.airborneSprayIntensity * 8.0f));
         for (int i = 0; i < sprayCount; ++i) {
             const float side = (i % 2 == 0 ? -1.0f : 1.0f);
-            Vec3 p =
-                origin +
-                cue.directionWorld * (0.15f + Random01() * 1.05f) +
-                cue.rightWorld * side * (0.18f + Random01() * cue.plumeWidth);
+            Vec3 p = input.hullContact.valid
+                ? origin - cue.directionWorld * (Random01() * 0.12f) + cue.rightWorld * side * (Random01() * 0.08f)
+                : origin + cue.directionWorld * (0.15f + Random01() * 1.05f) +
+                    cue.rightWorld * side * (0.18f + Random01() * cue.plumeWidth);
             p = WaterSurfacePoint(water, p, stats_.waterSampleCount, 0.06f);
 
             BoatSprayParticle particle;
@@ -874,7 +1011,7 @@ void BoatWaterVfxSystem::EmitBowImpact(const BoatWaterVfxInput& input, BoatWater
 }
 
 void BoatWaterVfxSystem::EmitPropWash(const BoatWaterVfxInput& input, BoatWaterVfxLod lod) {
-    if (!FeatureInRange(profile_.propeller, stats_.distanceToCamera)) {
+    if (!FeatureInRange(profile_.propeller, stats_.distanceToCamera) || input.hydro->propellerSubmersion <= 0.01f) {
         return;
     }
 
@@ -982,23 +1119,51 @@ void BoatWaterVfxSystem::EmitEntryExitEvents(const BoatWaterVfxInput& input, Boa
         Vec3(0.0f, 0.0f, length * 0.04f),
     }};
 
-    for (std::size_t i = 0; i < localProbes.size(); ++i) {
-        Vec3 p = TransformPoint(body, localProbes[i]);
-        const WaterSample sample = water.Sample(p);
+    const std::array<Vec3, 4> contactPoints{{
+        input.hullContact.portRootWorld,
+        input.hullContact.starboardRootWorld,
+        input.hullContact.sternPositionWorld,
+        input.hullContact.bowPositionWorld,
+    }};
+    const std::array<float, 4> contactWeights{{
+        input.hullContact.port,
+        input.hullContact.starboard,
+        input.hullContact.aft,
+        input.hullContact.fore,
+    }};
+    const std::size_t probeCount = input.hullContact.valid ? contactPoints.size() : localProbes.size();
+    for (std::size_t i = 0; i < probeCount; ++i) {
+        Vec3 p = input.hullContact.valid ? contactPoints[i] : TransformPoint(body, localProbes[i]);
+        WaterSample sample = water.Sample(p);
         ++stats_.waterSampleCount;
-        const float depth = sample.height - p.y;
+        const float depth = input.hullContact.valid ? Saturate(contactWeights[i]) : sample.height - p.y;
         const bool hadPrevious = previousProbeValid_[i] != 0u;
+        const bool wasWet = (previousProbeValid_[i] & 2u) != 0u;
         const float previousDepth = previousProbeDepths_[i];
+        const float enterThreshold = input.hullContact.valid ? 0.12f : 0.08f;
+        const float exitThreshold = input.hullContact.valid ? 0.04f : 0.02f;
+        const bool isWet = depth > (wasWet ? exitThreshold : enterThreshold);
+        const Vec3 previousPosition = previousProbePositions_[i];
         previousProbeDepths_[i] = depth;
-        previousProbeValid_[i] = 1u;
+        previousProbeValid_[i] = 1u | (isWet ? 2u : 0u);
+        if (isWet || !hadPrevious) {
+            previousProbePositions_[i] = p;
+        }
         if (!hadPrevious) {
             continue;
         }
 
-        const bool entered = previousDepth <= 0.02f && depth > 0.08f;
-        const bool exited = previousDepth > 0.08f && depth <= 0.02f;
+        const bool entered = !wasWet && isWet;
+        const bool exited = wasWet && !isWet;
         if (!entered && !exited) {
             continue;
+        }
+        if (input.hullContact.valid && exited) {
+            // A dry root has no valid current position. Release at the last
+            // wet location rather than projecting the root's zero value.
+            p = previousPosition;
+            sample = water.Sample(p);
+            ++stats_.waterSampleCount;
         }
 
         const BoatWaterEffectKind kind = entered ? BoatWaterEffectKind::Entry : BoatWaterEffectKind::Exit;
@@ -1066,7 +1231,9 @@ void BoatWaterVfxSystem::EmitWakeRipples(const BoatWaterVfxInput& input, BoatWat
     const HydroDebugState& hydro = *input.hydro;
     const IWaterSurface& water = *input.water;
     const Vec3 forward = HorizontalForward(body);
-    const Vec3 stern = body.position - forward * (std::max(input.hullLength, 0.1f) * 0.50f);
+    const Vec3 stern = input.hullContact.valid
+        ? input.hullContact.sternPositionWorld
+        : body.position - forward * (std::max(input.hullLength, 0.1f) * 0.50f);
     const float speed = RunningSpeed(hydro);
     int emitted = 0;
 
@@ -1122,7 +1289,7 @@ void BoatWaterVfxSystem::EmitWakeRipples(const BoatWaterVfxInput& input, BoatWat
         }
     }
 
-    if (emitted == 0 && speed > 2.0f && hydro.submergedArea > 0.1f) {
+    if (emitted == 0 && speed > 2.0f && AftContact(input) > 0.01f) {
         const float spacing = lod == BoatWaterVfxLod::Near ? 1.7f : 2.8f;
         if (!hasLastFallbackRippleStern_ ||
             Length(ProjectOnPlane(stern - lastFallbackRippleStern_, Vec3::Up())) >= spacing) {
@@ -1141,7 +1308,7 @@ void BoatWaterVfxSystem::EmitWakeRipples(const BoatWaterVfxInput& input, BoatWat
             lastFallbackRippleStern_ = stern;
             hasLastFallbackRippleStern_ = true;
         }
-    } else if (speed <= 2.0f) {
+    } else if (speed <= 2.0f || AftContact(input) <= 0.01f) {
         hasLastFallbackRippleStern_ = false;
     }
 }
@@ -1157,14 +1324,18 @@ void BoatWaterVfxSystem::EmitLowLodWake(const BoatWaterVfxInput& input) {
     const Vec3 forward = HorizontalForward(body);
     const float speed = RunningSpeed(hydro);
     const float speedBlend = FeatureBlend(profile_.lowLodWake, speed);
-    const float wetBlend = SmoothStep(0.10f, 1.2f, hydro.submergedArea);
+    const float wetBlend = input.hullContact.valid
+        ? AftContact(input)
+        : SmoothStep(0.10f, 1.2f, hydro.submergedArea);
     const float intensity = Saturate(speedBlend * wetBlend);
     if (intensity <= 0.02f) {
         return;
     }
 
     lowLodWake_.active = true;
-    lowLodWake_.origin = body.position - forward * (std::max(input.hullLength, 0.1f) * 0.50f);
+    lowLodWake_.origin = input.hullContact.valid
+        ? input.hullContact.sternPositionWorld
+        : body.position - forward * (std::max(input.hullLength, 0.1f) * 0.50f);
     lowLodWake_.direction = -forward;
     lowLodWake_.intensity = intensity;
     lowLodWake_.speed = speed;

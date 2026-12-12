@@ -73,6 +73,9 @@ float PhillipsWeight(
 }
 
 float ExpDecay(float dt, float seconds) {
+    if (!std::isfinite(seconds)) {
+        return seconds > 0.0f ? 1.0f : 0.0f;
+    }
     if (seconds <= 1.0e-4f) {
         return 0.0f;
     }
@@ -313,58 +316,124 @@ void CustomOceanWakeBuffer::Recenter(const Vec3& requestedCenter) {
 }
 
 void CustomOceanWakeBuffer::Advance(float fixedDt, const CustomOceanProfile& profile) {
-    if (cells_.empty()) {
+    if (cells_.empty() || !std::isfinite(fixedDt) || fixedDt <= 0.0f) {
         return;
     }
 
-    const float displacementDecay = ExpDecay(fixedDt, profile.wakeDisplacementDecaySeconds);
-    const float foamDecay = ExpDecay(fixedDt, profile.wakeFoamDecaySeconds);
-    const float flattenDecay = ExpDecay(fixedDt, profile.wakeFlattenDecaySeconds);
-    const float turbulenceDecay = ExpDecay(fixedDt, profile.wakeTurbulenceDecaySeconds);
+    // Preserve the established diffusion at 120 Hz, scaling it with elapsed
+    // time at other rates. Bound catch-up work after a long pause; decay and
+    // current still use the full elapsed time and every blend stays stable.
+    constexpr float referenceRate = 120.0f;
+    constexpr int maxSubsteps = 120;
+    const int substeps = static_cast<int>(std::min(
+        std::max(1.0, std::ceil(static_cast<double>(fixedDt) * referenceRate - 1.0e-6)),
+        static_cast<double>(maxSubsteps)));
+    const float dt = fixedDt / static_cast<float>(std::max(substeps, 1));
+    const float stepScale = dt * referenceRate;
+    const float displacementMix = std::min(0.075f * stepScale, 0.25f);
+    const float foamMix = std::min(0.045f * stepScale, 0.25f);
+    const float flattenMix = std::min(0.030f * stepScale, 0.25f);
+    const float turbulenceMix = std::min(0.060f * stepScale, 0.25f);
+    const float displacementDecay = ExpDecay(dt, profile.wakeDisplacementDecaySeconds);
+    const float foamDecay = ExpDecay(dt, profile.wakeFoamDecaySeconds);
+    const float flattenDecay = ExpDecay(dt, profile.wakeFlattenDecaySeconds);
+    const float turbulenceDecay = ExpDecay(dt, profile.wakeTurbulenceDecaySeconds);
 
-    for (std::size_t i = 0; i < cells_.size(); ++i) {
-        CustomOceanWakeSample sample = cells_[i];
-        sample.displacement *= displacementDecay;
-        sample.foam = kWakeFoamEnabled ? sample.foam * foamDecay : 0.0f;
-        sample.flatten *= flattenDecay;
-        sample.turbulence *= turbulenceDecay;
-        sample.hullMask = 0.0f;
-        scratch_[i] = sample;
-    }
-
-    for (int z = 1; z < resolution_ - 1; ++z) {
-        for (int x = 1; x < resolution_ - 1; ++x) {
-            const CustomOceanWakeSample& c = scratch_[Index(x, z)];
-            const CustomOceanWakeSample& l = scratch_[Index(x - 1, z)];
-            const CustomOceanWakeSample& r = scratch_[Index(x + 1, z)];
-            const CustomOceanWakeSample& u = scratch_[Index(x, z - 1)];
-            const CustomOceanWakeSample& d = scratch_[Index(x, z + 1)];
-
-            CustomOceanWakeSample blurred = c;
-            blurred.displacement =
-                c.displacement * 0.70f +
-                (l.displacement + r.displacement + u.displacement + d.displacement) * 0.075f;
-            blurred.foam = kWakeFoamEnabled
-                ? c.foam * 0.82f + (l.foam + r.foam + u.foam + d.foam) * 0.045f
-                : 0.0f;
-            blurred.flatten =
-                c.flatten * 0.88f +
-                (l.flatten + r.flatten + u.flatten + d.flatten) * 0.030f;
-            blurred.turbulence =
-                c.turbulence * 0.76f +
-                (l.turbulence + r.turbulence + u.turbulence + d.turbulence) * 0.060f;
-            blurred.hullMask = 0.0f;
-            cells_[Index(x, z)] = ClampWakeSample(blurred);
+    const auto currentOffset = [&](float velocity) {
+        if (!std::isfinite(velocity)) {
+            return 0.0f;
         }
-    }
+        const double offset = static_cast<double>(velocity) * dt / cellSizeMeters_;
+        const double limit = static_cast<double>(resolution_) + 1.0;
+        return static_cast<float>(std::clamp(offset, -limit, limit));
+    };
+    const float offsetX = currentOffset(profile.currentVelocity.x);
+    const float offsetZ = currentOffset(profile.currentVelocity.z);
+    const bool advect = offsetX != 0.0f || offsetZ != 0.0f;
 
-    for (int x = 0; x < resolution_; ++x) {
-        cells_[Index(x, 0)] = scratch_[Index(x, 0)];
-        cells_[Index(x, resolution_ - 1)] = scratch_[Index(x, resolution_ - 1)];
-    }
-    for (int z = 0; z < resolution_; ++z) {
-        cells_[Index(0, z)] = scratch_[Index(0, z)];
-        cells_[Index(resolution_ - 1, z)] = scratch_[Index(resolution_ - 1, z)];
+    const CustomOceanWakeSample empty;
+    const auto sourceCell = [&](int x, int z) -> const CustomOceanWakeSample& {
+        return x >= 0 && x < resolution_ && z >= 0 && z < resolution_
+            ? cells_[Index(x, z)] : empty;
+    };
+    const auto advectedSample = [&](int x, int z) {
+        // Backtrace in the world-aligned buffer, independent of boat motion.
+        // Empty inflow lets old wake leave the domain instead of sticking to
+        // a clamped border texel.
+        const float sx = static_cast<float>(x) - offsetX;
+        const float sz = static_cast<float>(z) - offsetZ;
+        if (sx <= -1.0f || sz <= -1.0f ||
+            sx >= static_cast<float>(resolution_) || sz >= static_cast<float>(resolution_)) {
+            return CustomOceanWakeSample{};
+        }
+        const int x0 = static_cast<int>(std::floor(sx));
+        const int z0 = static_cast<int>(std::floor(sz));
+        const float tx = sx - static_cast<float>(x0);
+        const float tz = sz - static_cast<float>(z0);
+        const CustomOceanWakeSample& a = sourceCell(x0, z0);
+        const CustomOceanWakeSample& b = sourceCell(x0 + 1, z0);
+        const CustomOceanWakeSample& c = sourceCell(x0, z0 + 1);
+        const CustomOceanWakeSample& d = sourceCell(x0 + 1, z0 + 1);
+        const auto bilerp = [&](float av, float bv, float cv, float dv) {
+            return (av + (bv - av) * tx) * (1.0f - tz) +
+                (cv + (dv - cv) * tx) * tz;
+        };
+        return CustomOceanWakeSample{
+            bilerp(a.displacement, b.displacement, c.displacement, d.displacement),
+            bilerp(a.foam, b.foam, c.foam, d.foam),
+            bilerp(a.flatten, b.flatten, c.flatten, d.flatten),
+            bilerp(a.turbulence, b.turbulence, c.turbulence, d.turbulence),
+            0.0f};
+    };
+
+    for (int step = 0; step < substeps; ++step) {
+        for (int z = 0; z < resolution_; ++z) {
+            for (int x = 0; x < resolution_; ++x) {
+                CustomOceanWakeSample sample = advect ? advectedSample(x, z) : cells_[Index(x, z)];
+                sample.displacement *= displacementDecay;
+                sample.foam = kWakeFoamEnabled ? sample.foam * foamDecay : 0.0f;
+                sample.flatten *= flattenDecay;
+                sample.turbulence *= turbulenceDecay;
+                sample.hullMask = 0.0f;
+                scratch_[Index(x, z)] = sample;
+            }
+        }
+
+        for (int z = 1; z < resolution_ - 1; ++z) {
+            for (int x = 1; x < resolution_ - 1; ++x) {
+                const CustomOceanWakeSample& c = scratch_[Index(x, z)];
+                const CustomOceanWakeSample& l = scratch_[Index(x - 1, z)];
+                const CustomOceanWakeSample& r = scratch_[Index(x + 1, z)];
+                const CustomOceanWakeSample& u = scratch_[Index(x, z - 1)];
+                const CustomOceanWakeSample& d = scratch_[Index(x, z + 1)];
+
+                CustomOceanWakeSample blurred = c;
+                blurred.displacement =
+                    c.displacement * (1.0f - 4.0f * displacementMix) +
+                    (l.displacement + r.displacement + u.displacement + d.displacement) * displacementMix;
+                blurred.foam = kWakeFoamEnabled
+                    ? c.foam * (1.0f - 4.0f * foamMix) +
+                        (l.foam + r.foam + u.foam + d.foam) * foamMix
+                    : 0.0f;
+                blurred.flatten =
+                    c.flatten * (1.0f - 4.0f * flattenMix) +
+                    (l.flatten + r.flatten + u.flatten + d.flatten) * flattenMix;
+                blurred.turbulence =
+                    c.turbulence * (1.0f - 4.0f * turbulenceMix) +
+                    (l.turbulence + r.turbulence + u.turbulence + d.turbulence) * turbulenceMix;
+                blurred.hullMask = 0.0f;
+                cells_[Index(x, z)] = ClampWakeSample(blurred);
+            }
+        }
+
+        for (int x = 0; x < resolution_; ++x) {
+            cells_[Index(x, 0)] = scratch_[Index(x, 0)];
+            cells_[Index(x, resolution_ - 1)] = scratch_[Index(x, resolution_ - 1)];
+        }
+        for (int z = 0; z < resolution_; ++z) {
+            cells_[Index(0, z)] = scratch_[Index(0, z)];
+            cells_[Index(resolution_ - 1, z)] = scratch_[Index(resolution_ - 1, z)];
+        }
     }
 }
 
@@ -405,7 +474,7 @@ void CustomOceanWakeBuffer::AddSplat(const CustomOceanWakeSplat& splat) {
             const float along = Dot(rel, direction) / std::max(alongRadius, 1.0e-4f);
             const float cross = Dot(rel, right) / std::max(crossRadius, 1.0e-4f);
             const float ellipse = along * along + cross * cross;
-            if (ellipse > 1.0f) {
+            if (ellipse > 1.0f || (splat.trailingOnly && along < 0.0f)) {
                 continue;
             }
 
@@ -462,6 +531,14 @@ void CustomOceanWakeBuffer::AddFoamSplat(const BoatWaterFoamSplat& splat) {
     wake.flatten = 0.09f * intensity;
     wake.turbulence = 0.10f * intensity;
     wake.breakup = 0.20f;
+    wake.trailingOnly =
+        splat.kind == BoatWaterEffectKind::RunningSurface ||
+        splat.kind == BoatWaterEffectKind::Propeller ||
+        splat.kind == BoatWaterEffectKind::Wash ||
+        splat.kind == BoatWaterEffectKind::WakeArm ||
+        splat.kind == BoatWaterEffectKind::SternWave ||
+        splat.kind == BoatWaterEffectKind::WakeRipple ||
+        splat.kind == BoatWaterEffectKind::LowLodWake;
 
     switch (splat.kind) {
     case BoatWaterEffectKind::WakeArm:

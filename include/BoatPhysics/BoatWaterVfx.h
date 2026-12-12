@@ -65,6 +65,13 @@ struct BoatWaterVfxProfile {
     std::size_t maxRipplePatches = 192;
     std::size_t maxFrameCommands = 256;
 
+    // A renderer with a persistent water buffer need not store duplicate foam
+    // particles for wake kinds that it renders exclusively through that buffer.
+    bool gridOwnsWakeFoam = false;
+    // Zero retains legacy per-update births. Positive rates cadence only
+    // continuous running foam particles; commands, spray and events stay live.
+    float runningFoamEmissionHz = 0.0f;
+
     BoatWaterVfxFeatureProfile bow{true, 90.0f, 1.0f, 0.0f, 1.0f};
     BoatWaterVfxFeatureProfile wash{true, 90.0f, 1.0f, 0.0f, 1.0f};
     BoatWaterVfxFeatureProfile propeller{true, 90.0f, 1.0f, 0.0f, 1.0f};
@@ -173,6 +180,22 @@ struct BoatWaterVfxStats {
     bool forcedImpactBurstActive = false;
 };
 
+// Optional contact information from the rendered hull. A dry contact has zero
+// weight; its position is ignored. This lets a renderer use the same transformed
+// mesh for visible water contact and VFX births, including visual mesh offsets.
+struct BoatWaterVfxHullContact {
+    bool valid = false;
+    float total = 0.0f;
+    float aft = 0.0f;
+    float fore = 0.0f;
+    float port = 0.0f;
+    float starboard = 0.0f;
+    Vec3 sternPositionWorld = Vec3::Zero();
+    Vec3 bowPositionWorld = Vec3::Zero();
+    Vec3 portRootWorld = Vec3::Zero();
+    Vec3 starboardRootWorld = Vec3::Zero();
+};
+
 struct BoatWaterVfxInput {
     const RigidBodyState* body = nullptr;
     const HydroDebugState* hydro = nullptr;
@@ -186,6 +209,7 @@ struct BoatWaterVfxInput {
     float beam = 2.2f;
     bool visible = true;
     BoatWaterSurfaceContext surfaceContext;
+    BoatWaterVfxHullContact hullContact;
 };
 
 class BoatWaterVfxSystem {
@@ -248,6 +272,7 @@ private:
     BoatWaterVfxStats stats_;
     std::array<float, kProbeCount> previousProbeDepths_{};
     std::array<std::uint8_t, kProbeCount> previousProbeValid_{};
+    std::array<Vec3, kProbeCount> previousProbePositions_{};
     Vec3 lastFallbackRippleStern_ = Vec3::Zero();
     bool hasLastFallbackRippleStern_ = false;
     float previousSlammingMagnitude_ = 0.0f;
@@ -257,6 +282,7 @@ private:
     float starboardImpactBurstEnergy_ = 0.0f;
     float forcedImpactBurstTimer_ = 0.0f;
     float forcedImpactBurstIntensity_ = 0.0f;
+    float runningFoamEmissionRemainder_ = 0.0f;
     std::uint32_t rngState_ = 0xA511E9B3u;
 };
 

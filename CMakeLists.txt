@@ -12,6 +12,7 @@ add_library(BoatPhysics STATIC
     src/BoatHydroController.cpp
     src/BoatHullFactory.cpp
     src/BoatPresets.cpp
+    src/BoatVisualContact.cpp
     src/BoatWaterVfx.cpp
     src/CustomOcean.cpp
     src/NearShoreWaveModel.cpp
@@ -60,6 +61,12 @@ add_executable(BoatWaterVfxTests
 )
 
 target_link_libraries(BoatWaterVfxTests PRIVATE BoatPhysics)
+
+add_executable(BoatVisualContactTests
+    tests/BoatVisualContactTests.cpp
+)
+
+target_link_libraries(BoatVisualContactTests PRIVATE BoatPhysics)
 
 add_executable(CustomOceanTests
     tests/CustomOceanTests.cpp
@@ -301,6 +308,7 @@ endif()
 enable_testing()
 add_test(NAME BoatHydroControllerTests COMMAND BoatHydroControllerTests)
 add_test(NAME BoatWaterVfxTests COMMAND BoatWaterVfxTests)
+add_test(NAME BoatVisualContactTests COMMAND BoatVisualContactTests)
 add_test(NAME CustomOceanTests COMMAND CustomOceanTests)
 add_test(NAME BoatHandlingBenchmark COMMAND BoatHandlingBenchmark)
 add_test(NAME WaterVisualProbe COMMAND WaterVisualProbe "${CMAKE_CURRENT_BINARY_DIR}/water_visual_probe.bmp")
