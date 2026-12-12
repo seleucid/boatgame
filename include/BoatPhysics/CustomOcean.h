@@ -110,6 +110,9 @@ struct CustomOceanWakeSplat {
     float directionalTaper = 0.0f;
     float breakup = 0.0f;
     float foamEdgeBias = 0.0f;
+    // direction points downstream; persistent wake deposits cannot extend
+    // upstream of position. Contact spray can keep a symmetric footprint.
+    bool trailingOnly = false;
 };
 
 struct CustomOceanStats {

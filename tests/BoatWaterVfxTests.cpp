@@ -394,6 +394,289 @@ void TestWakeMorphologyRespondsToHullFormAndPlaning() {
     assert(cruiserVfx.GetSprayParticles().size() < speedboatVfx.GetSprayParticles().size());
 }
 
+BoatWaterVfxProfile RunningContactProfile() {
+    BoatWaterVfxProfile profile;
+    profile.bow.enabled = false;
+    profile.propeller.enabled = false;
+    profile.entry.enabled = false;
+    profile.exit.enabled = false;
+    profile.ripple.enabled = false;
+    return profile;
+}
+
+void TestDryHighSpeedHullDoesNotCreateContactWhitewater() {
+    RigidBodyState body;
+    body.mass = 1200.0f;
+    body.position.y = 5.0f;
+    BoatHydroParams params;
+    FlatWaterSurface water;
+    HydroDebugState debug = MakeActiveWaterVfxDebug();
+    debug.speed = debug.speedThroughWater = 32.0f;
+    debug.propellerSubmersion = 0.0f;
+    const Vec3 camera = body.position + Vec3(0.0f, 6.0f, -16.0f);
+
+    // Explicit visual contact is authoritative even when the previous physics
+    // tick still reports wetted area/impact forces.
+    BoatWaterVfxInput input = MakeInput(body, debug, params, water, camera);
+    input.hullContact.valid = true;
+    BoatWaterVfxSystem vfx;
+    vfx.Update(input);
+    assert(vfx.GetFoamPatches().empty());
+    assert(vfx.GetSprayParticles().empty());
+    assert(vfx.GetFoamSplats().empty());
+    assert(vfx.GetDisturbanceImpulses().empty());
+    assert(vfx.GetRipplePatches().empty());
+
+    input.cameraPosition = body.position + Vec3(0.0f, 0.0f, -300.0f);
+    vfx.Update(input);
+    assert(!vfx.GetLowLodWakeState().active);
+
+    // Legacy callers also stop continuous running emission when completely dry.
+    input.hullContact.valid = false;
+    input.cameraPosition = camera;
+    debug.submergedArea = 0.0f;
+    BoatWaterVfxSystem legacy;
+    legacy.Update(input);
+    assert(legacy.GetFoamPatches().empty());
+    assert(legacy.GetSprayParticles().empty());
+}
+
+void TestChineEmissionFollowsOnlyTheWetRoot() {
+    RigidBodyState body;
+    body.mass = 1200.0f;
+    BoatHydroParams params;
+    FlatWaterSurface water;
+    HydroDebugState debug = MakeActiveWaterVfxDebug();
+    debug.planingLengthFroude = 1.4f;
+    BoatWaterVfxInput input = MakeInput(body, debug, params, water, Vec3(0.0f, 6.0f, -16.0f));
+    input.hullContact.valid = true;
+    input.hullContact.total = 1.0f;
+    input.hullContact.port = 1.0f;
+    input.hullContact.portRootWorld = Vec3(-0.75f, 0.0f, -2.0f);
+    // Starboard, forebody, and stern are dry. Their unused roots must not emit.
+    BoatWaterVfxSystem vfx(RunningContactProfile());
+    vfx.Update(input);
+    assert(!vfx.GetFoamPatches().empty());
+    assert(!vfx.GetSprayParticles().empty());
+    for (const BoatFoamPatch& patch : vfx.GetFoamPatches()) {
+        assert(patch.kind == BoatWaterEffectKind::Chine);
+        const Vec3 relative = patch.position - input.hullContact.portRootWorld;
+        assert(relative.x <= 0.01f);
+        // Even the longitudinal footprint begins behind the contact root.
+        assert(relative.z + patch.radius * patch.stretch <= 0.01f);
+    }
+    for (const BoatSprayParticle& particle : vfx.GetSprayParticles()) {
+        assert(Near(particle.position.x, input.hullContact.portRootWorld.x, 1.0e-5f));
+        assert(Near(particle.position.z, input.hullContact.portRootWorld.z, 1.0e-5f));
+    }
+
+    // Moving the mesh contact independently of the body center must move every
+    // source by the same amount, without consulting an old fixed hull offset.
+    const Vec3 rootShift(11.0f, 0.0f, -7.0f);
+    input.hullContact.portRootWorld += rootShift;
+    BoatWaterVfxSystem shifted(RunningContactProfile());
+    shifted.Update(input);
+    assert(shifted.GetFoamPatches().size() == vfx.GetFoamPatches().size());
+    assert(shifted.GetSprayParticles().size() == vfx.GetSprayParticles().size());
+    for (std::size_t i = 0; i < vfx.GetFoamPatches().size(); ++i) {
+        const Vec3 delta = shifted.GetFoamPatches()[i].position - vfx.GetFoamPatches()[i].position;
+        assert(Length(delta - rootShift) < 1.0e-4f);
+    }
+}
+
+void TestDepositedFoamPersistsAndFollowsWaterAfterJump() {
+    RigidBodyState body;
+    body.mass = 1200.0f;
+    BoatHydroParams params;
+    FlatWaterSurface water;
+    HydroDebugState debug = MakeActiveWaterVfxDebug();
+    debug.planingLengthFroude = 1.4f;
+    BoatWaterVfxInput input = MakeInput(body, debug, params, water, Vec3(0.0f, 6.0f, -16.0f));
+    input.hullContact.valid = true;
+    input.hullContact.total = input.hullContact.aft = 1.0f;
+    input.hullContact.port = input.hullContact.starboard = 1.0f;
+    input.hullContact.sternPositionWorld = Vec3(0.0f, 0.0f, -3.1f);
+    input.hullContact.portRootWorld = Vec3(-0.8f, 0.0f, -1.7f);
+    input.hullContact.starboardRootWorld = Vec3(0.8f, 0.0f, -1.7f);
+    BoatWaterVfxSystem vfx(RunningContactProfile());
+    vfx.Update(input);
+    assert(!vfx.GetFoamPatches().empty());
+    const BoatFoamPatch deposited = vfx.GetFoamPatches().front();
+    const std::size_t depositedCount = vfx.GetFoamPatches().size();
+
+    body.position += Vec3(50.0f, 6.0f, 80.0f);
+    input.hullContact = BoatWaterVfxHullContact{};
+    input.hullContact.valid = true;
+    input.fixedDt = 0.1f;
+    input.cameraPosition = body.position + Vec3(0.0f, 6.0f, -16.0f);
+    water.velocity = Vec3(1.7f, 0.0f, 0.4f);
+    vfx.Update(input);
+    assert(vfx.GetStats().emittedFoamPatches == 0);
+    assert(vfx.GetFoamPatches().size() == depositedCount);
+    const BoatFoamPatch& aged = vfx.GetFoamPatches().front();
+    assert(Near(aged.age, deposited.age + input.fixedDt, 1.0e-5f));
+    assert(Length(aged.position - deposited.position) < 0.3f);
+    assert(Length(aged.velocity - water.velocity) < Length(deposited.velocity - water.velocity));
+    assert(aged.radius > deposited.radius && aged.radius <= deposited.radius + 0.24f);
+    assert(aged.intensity < deposited.intensity);
+    assert(Near(aged.position.y, water.height + 0.025f, 1.0e-5f));
+
+    for (int i = 0; i < 80; ++i) {
+        vfx.Update(input);
+    }
+    assert(vfx.GetFoamPatches().empty());
+}
+
+void TestImpactSprayIsConsistentAcrossMovingReferenceFrames() {
+    BoatWaterVfxProfile profile = RunningContactProfile();
+    profile.dynamicFoam.enabled = false;
+    profile.entry.enabled = true;
+    RigidBodyState body;
+    body.mass = 1200.0f;
+    body.linearVelocity = Vec3(0.0f, 0.0f, 28.0f);
+    BoatHydroParams params;
+    FlatWaterSurface water;
+    water.velocity = Vec3(0.7f, 0.0f, -0.2f);
+    HydroDebugState debug = MakeActiveWaterVfxDebug();
+    debug.speed = debug.speedThroughWater = 28.0f;
+    debug.horizontalThroughWaterVelocity = Vec3(0.0f, 0.0f, 28.0f);
+    debug.airReferenceVelocity = Vec3(1.0f, 0.0f, 2.0f);
+    BoatWaterVfxInput input = MakeInput(body, debug, params, water, Vec3(0.0f, 6.0f, -16.0f));
+    input.hullContact.valid = true;
+    input.hullContact.total = input.hullContact.aft = 1.0f;
+    input.hullContact.port = input.hullContact.starboard = 1.0f;
+    input.hullContact.portRootWorld = Vec3(-0.8f, 0.0f, -1.7f);
+    input.hullContact.starboardRootWorld = Vec3(0.8f, 0.0f, -1.7f);
+
+    const Vec3 frameVelocity(5.0f, 0.0f, -3.0f);
+    RigidBodyState movingBody = body;
+    movingBody.linearVelocity += frameVelocity;
+    FlatWaterSurface movingWater = water;
+    movingWater.velocity += frameVelocity;
+    HydroDebugState movingDebug = debug;
+    movingDebug.airReferenceVelocity += frameVelocity;
+    movingDebug.waterReferenceVelocity += frameVelocity;
+    movingDebug.speedOverGround = Length(movingBody.linearVelocity);
+    BoatWaterVfxInput movingInput = input;
+    movingInput.body = &movingBody;
+    movingInput.water = &movingWater;
+    movingInput.hydro = &movingDebug;
+
+    BoatWaterVfxSystem base(profile);
+    BoatWaterVfxSystem moving(profile);
+    base.TriggerDebugImpactBurst(0.95f, 0.35f);
+    moving.TriggerDebugImpactBurst(0.95f, 0.35f);
+    base.Update(input);
+    moving.Update(movingInput);
+    assert(!base.GetSprayParticles().empty());
+    assert(base.GetSprayParticles().size() == moving.GetSprayParticles().size());
+    for (std::size_t i = 0; i < base.GetSprayParticles().size(); ++i) {
+        const BoatSprayParticle& a = base.GetSprayParticles()[i];
+        const BoatSprayParticle& b = moving.GetSprayParticles()[i];
+        assert(a.kind == b.kind);
+        assert(Length((b.velocity - a.velocity) - frameVelocity) < 1.0e-4f);
+        assert(Length(b.position - a.position) < 1.0e-4f);
+    }
+
+    input.visible = movingInput.visible = false;
+    input.fixedDt = movingInput.fixedDt = 0.05f;
+    base.Update(input);
+    moving.Update(movingInput);
+    for (std::size_t i = 0; i < base.GetSprayParticles().size(); ++i) {
+        const BoatSprayParticle& a = base.GetSprayParticles()[i];
+        const BoatSprayParticle& b = moving.GetSprayParticles()[i];
+        assert(Length((b.velocity - a.velocity) - frameVelocity) < 1.0e-4f);
+        assert(Length((b.position - a.position) - frameVelocity * input.fixedDt) < 1.0e-4f);
+    }
+}
+
+void TestGridOwnedFoamCadencePreservesFreshAndAgedContact() {
+    BoatWaterVfxProfile profile = RunningContactProfile();
+    profile.maxFoamPatches = 192;
+    profile.gridOwnsWakeFoam = true;
+    profile.runningFoamEmissionHz = 30.0f;
+    profile.dynamicFoam.scale = 0.22f;
+    RigidBodyState body;
+    body.mass = 1200.0f;
+    body.linearVelocity = Vec3(0.0f, 0.0f, 28.0f);
+    BoatHydroParams params;
+    FlatWaterSurface water;
+    HydroDebugState debug = MakeActiveWaterVfxDebug();
+    debug.speed = debug.speedThroughWater = 28.0f;
+    debug.horizontalThroughWaterVelocity = body.linearVelocity;
+    debug.planingLengthFroude = 1.4f;
+    debug.slipAngleDegrees = 0.0f;
+    debug.chineRailEngagement = 0.0f;
+    debug.slammingForce = Vec3::Zero();
+    BoatWaterVfxInput input = MakeInput(body, debug, params, water, Vec3(0.0f, 6.0f, -16.0f));
+    input.hullContact.valid = true;
+    input.hullContact.total = input.hullContact.aft = 1.0f;
+    input.hullContact.port = input.hullContact.starboard = 1.0f;
+    input.hullContact.sternPositionWorld = Vec3(0.0f, 0.0f, -3.1f);
+    input.hullContact.portRootWorld = Vec3(-0.8f, 0.0f, -1.7f);
+    input.hullContact.starboardRootWorld = Vec3(0.8f, 0.0f, -1.7f);
+
+    std::size_t birthsAt120 = 0;
+    std::size_t birthsAt60 = 0;
+    BoatWaterVfxSystem fine(profile);
+    input.fixedDt = 1.0f / 120.0f;
+    for (int i = 0; i < 120; ++i) {
+        fine.Update(input);
+        birthsAt120 += fine.GetStats().emittedFoamPatches;
+        assert(fine.GetStats().droppedFoamPatches == 0);
+    }
+    BoatWaterVfxSystem coarse(profile);
+    input.fixedDt = 1.0f / 60.0f;
+    for (int i = 0; i < 60; ++i) {
+        coarse.Update(input);
+        birthsAt60 += coarse.GetStats().emittedFoamPatches;
+    }
+    assert(birthsAt120 == birthsAt60);
+    assert(birthsAt120 > 60 && birthsAt120 < profile.maxFoamPatches);
+    assert(CountFoamKind(fine, BoatWaterEffectKind::RunningSurface) == 0);
+    assert(CountFoamKind(fine, BoatWaterEffectKind::WakeArm) == 0);
+    assert(CountFoamKind(fine, BoatWaterEffectKind::SternWave) == 0);
+    assert(std::any_of(fine.GetFoamSplats().begin(), fine.GetFoamSplats().end(),
+        [](const BoatWaterFoamSplat& splat) { return splat.kind == BoatWaterEffectKind::WakeArm; }));
+
+    input.fixedDt = 1.0f / 120.0f;
+    for (int i = 0; i < 240; ++i) {
+        fine.Update(input);
+        assert(fine.GetStats().droppedFoamPatches == 0);
+    }
+    float oldest = 0.0f;
+    float youngest = 100.0f;
+    for (const BoatFoamPatch& patch : fine.GetFoamPatches()) {
+        oldest = std::max(oldest, patch.age);
+        youngest = std::min(youngest, patch.age);
+    }
+    // The pool contains both developed foam and a current contact source;
+    // it no longer fills in 0.1 s then drops every new source until expiry.
+    assert(oldest > 1.0f);
+    assert(youngest < 1.0f / profile.runningFoamEmissionHz);
+}
+
+void TestContactEventsDoNotWaitForRunningFoamCadence() {
+    BoatWaterVfxProfile profile = RunningContactProfile();
+    profile.gridOwnsWakeFoam = true;
+    profile.runningFoamEmissionHz = 30.0f;
+    profile.entry.enabled = true;
+    RigidBodyState body;
+    BoatHydroParams params;
+    HydroDebugState debug;
+    FlatWaterSurface water;
+    BoatWaterVfxInput input = MakeInput(body, debug, params, water, Vec3(0.0f, 6.0f, -16.0f));
+    input.fixedDt = 1.0f / 120.0f;
+    input.hullContact.valid = true;
+    BoatWaterVfxSystem vfx(profile);
+    vfx.Update(input);
+    input.hullContact.total = input.hullContact.port = 1.0f;
+    input.hullContact.portRootWorld = Vec3(-0.8f, 0.0f, -1.7f);
+    vfx.Update(input);
+    assert(HasEvent(vfx, BoatWaterEffectKind::Entry));
+    assert(CountFoamKind(vfx, BoatWaterEffectKind::Entry) > 0);
+}
+
 void TestDeterminism() {
     RigidBodyState body;
     body.mass = 1200.0f;
@@ -439,6 +722,12 @@ int main() {
     TestExternalSprayBudgetAgingAndClassification();
     TestDebugImpactBurstEmitsChineAndEntrySpray();
     TestWakeMorphologyRespondsToHullFormAndPlaning();
+    TestDryHighSpeedHullDoesNotCreateContactWhitewater();
+    TestChineEmissionFollowsOnlyTheWetRoot();
+    TestDepositedFoamPersistsAndFollowsWaterAfterJump();
+    TestImpactSprayIsConsistentAcrossMovingReferenceFrames();
+    TestGridOwnedFoamCadencePreservesFreshAndAgedContact();
+    TestContactEventsDoNotWaitForRunningFoamCadence();
     TestDeterminism();
 
     std::cout << "BoatWaterVfx tests passed\n";

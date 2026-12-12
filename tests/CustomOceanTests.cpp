@@ -11,6 +11,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -400,6 +401,203 @@ void TestWakeBufferSplatDecayAndClamp() {
     assert(decayed.flatten >= 0.0f && decayed.flatten <= 1.0f);
 }
 
+void TestTrailingWakeDepositsStayDownstreamOfSource() {
+    CustomOceanWakeBuffer wake;
+    wake.Configure(96, 48.0f);
+    CustomOceanWakeSplat splat;
+    splat.position = Vec3(1.25f, 0.0f, -2.25f);
+    splat.direction = NormalizeOr(Vec3(-0.6f, 0.0f, -0.8f), Vec3::Forward());
+    splat.radius = 3.0f;
+    splat.stretch = 6.0f;
+    splat.displacement = 0.20f;
+    splat.foam = 0.70f;
+    splat.flatten = 0.40f;
+    splat.turbulence = 0.50f;
+    splat.trailingOnly = true;
+    wake.AddSplat(splat);
+
+    for (int z = 0; z < wake.GetResolution(); ++z) {
+        for (int x = 0; x < wake.GetResolution(); ++x) {
+            const Vec3 position(
+                (static_cast<float>(x) + 0.5f) * wake.GetCellSizeMeters() - 24.0f,
+                0.0f,
+                (static_cast<float>(z) + 0.5f) * wake.GetCellSizeMeters() - 24.0f);
+            if (Dot(position - splat.position, splat.direction) < -1.0e-5f) {
+                const CustomOceanWakeSample& cell =
+                    wake.GetCells()[static_cast<std::size_t>(z * wake.GetResolution() + x)];
+                assert(cell.displacement == 0.0f);
+                assert(cell.foam == 0.0f);
+                assert(cell.flatten == 0.0f);
+                assert(cell.turbulence == 0.0f);
+            }
+        }
+    }
+    const Vec3 upstream = splat.position - splat.direction * 3.0f;
+    const Vec3 downstream = splat.position + splat.direction * 3.0f;
+    assert(wake.Sample(upstream).foam == 0.0f);
+    assert(wake.Sample(downstream).foam > 0.10f);
+
+    // The opt-in must not change radial contact and impact deposits.
+    wake.Reset();
+    splat.trailingOnly = false;
+    wake.AddSplat(splat);
+    assert(wake.Sample(upstream).foam > 0.10f);
+}
+
+void TestPersistentFoamKindsUseTrailingFootprints() {
+    CustomOceanWakeBuffer wake;
+    wake.Configure(64, 32.0f);
+    BoatWaterFoamSplat splat;
+    splat.direction = Vec3::Forward();
+    splat.radius = 2.0f;
+    splat.stretch = 3.0f;
+    splat.intensity = 1.0f;
+    const BoatWaterEffectKind persistentKinds[] = {
+        BoatWaterEffectKind::RunningSurface,
+        BoatWaterEffectKind::Propeller,
+        BoatWaterEffectKind::Wash,
+        BoatWaterEffectKind::WakeArm,
+        BoatWaterEffectKind::SternWave,
+        BoatWaterEffectKind::WakeRipple,
+        BoatWaterEffectKind::LowLodWake};
+    for (BoatWaterEffectKind kind : persistentKinds) {
+        wake.Reset();
+        splat.kind = kind;
+        wake.AddFoamSplat(splat);
+        const CustomOceanWakeSample upstream = wake.Sample(Vec3(0.25f, 0.0f, -0.75f));
+        assert(upstream.foam == 0.0f);
+        assert(upstream.displacement == 0.0f);
+        assert(upstream.flatten == 0.0f);
+        assert(upstream.turbulence == 0.0f);
+        assert(wake.Sample(Vec3(0.25f, 0.0f, 0.75f)).foam > 0.005f);
+    }
+    for (BoatWaterEffectKind kind : {BoatWaterEffectKind::Bow, BoatWaterEffectKind::Chine}) {
+        wake.Reset();
+        splat.kind = kind;
+        wake.AddFoamSplat(splat);
+        assert(wake.Sample(Vec3(0.25f, 0.0f, -0.75f)).foam > 0.005f);
+    }
+}
+
+struct WakeFoamMoments {
+    double mass = 0.0;
+    double x = 0.0;
+    double z = 0.0;
+    double variance = 0.0;
+};
+
+WakeFoamMoments MeasureWakeFoam(const CustomOceanWakeBuffer& wake) {
+    WakeFoamMoments result;
+    for (int z = 0; z < wake.GetResolution(); ++z) {
+        for (int x = 0; x < wake.GetResolution(); ++x) {
+            const double wx = wake.GetCenter().x - wake.GetDomainMeters() * 0.5 +
+                (static_cast<double>(x) + 0.5) * wake.GetCellSizeMeters();
+            const double wz = wake.GetCenter().z - wake.GetDomainMeters() * 0.5 +
+                (static_cast<double>(z) + 0.5) * wake.GetCellSizeMeters();
+            const double foam = wake.GetCells()[static_cast<std::size_t>(z * wake.GetResolution() + x)].foam;
+            result.mass += foam;
+            result.x += foam * wx;
+            result.z += foam * wz;
+            result.variance += foam * (wx * wx + wz * wz);
+        }
+    }
+    assert(result.mass > 0.0);
+    result.x /= result.mass;
+    result.z /= result.mass;
+    result.variance = result.variance / result.mass - result.x * result.x - result.z * result.z;
+    return result;
+}
+
+void TestWakeAdvanceNoOpForZeroOrInvalidTime() {
+    CustomOceanWakeBuffer wake;
+    wake.Configure(32, 32.0f);
+    CustomOceanWakeSplat splat;
+    splat.radius = 2.5f;
+    splat.foam = 0.80f;
+    splat.displacement = -0.20f;
+    splat.flatten = 0.40f;
+    splat.turbulence = 0.60f;
+    wake.AddSplat(splat);
+    wake.AddHullMask(Vec3::Zero(), Vec3::Forward(), 8.0f, 2.4f);
+    const auto before = wake.GetCells();
+    CustomOceanProfile profile;
+    profile.currentVelocity = Vec3(4.0f, 0.0f, -3.0f);
+    for (float dt : {0.0f, -1.0f, std::numeric_limits<float>::infinity(),
+             std::numeric_limits<float>::quiet_NaN()}) {
+        wake.Advance(dt, profile);
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            const auto& after = wake.GetCells()[i];
+            assert(after.displacement == before[i].displacement);
+            assert(after.foam == before[i].foam);
+            assert(after.flatten == before[i].flatten);
+            assert(after.turbulence == before[i].turbulence);
+            assert(after.hullMask == before[i].hullMask);
+        }
+    }
+}
+
+void TestCurrentTransportsExistingWakeWithoutBoatMotion() {
+    CustomOceanWakeBuffer wake;
+    wake.Configure(96, 96.0f);
+    CustomOceanWakeSplat splat;
+    splat.position = Vec3(-10.5f, 0.0f, 0.5f);
+    splat.radius = 3.0f;
+    splat.foam = 0.70f;
+    splat.displacement = -0.20f;
+    splat.flatten = 0.40f;
+    splat.turbulence = 0.60f;
+    wake.AddSplat(splat);
+    wake.AddHullMask(splat.position, Vec3::Forward(), 8.0f, 2.4f);
+    const WakeFoamMoments before = MeasureWakeFoam(wake);
+
+    CustomOceanProfile profile;
+    profile.currentVelocity = Vec3(6.0f, 12.0f, -3.0f);
+    wake.Advance(1.0f, profile);
+    const WakeFoamMoments after = MeasureWakeFoam(wake);
+    assert(std::abs(after.x - before.x - 6.0) < 0.01);
+    assert(std::abs(after.z - before.z + 3.0) < 0.01);
+    assert(std::abs(after.mass / before.mass - std::exp(-1.0 / profile.wakeFoamDecaySeconds)) < 0.0001);
+    assert(wake.GetCenter().x == 0.0f && wake.GetCenter().z == 0.0f);
+    for (const CustomOceanWakeSample& cell : wake.GetCells()) {
+        assert(cell.hullMask == 0.0f);
+        assert(std::isfinite(cell.displacement));
+        assert(std::isfinite(cell.foam) && cell.foam >= 0.0f && cell.foam <= 1.0f);
+        assert(std::isfinite(cell.flatten) && cell.flatten >= 0.0f && cell.flatten <= 1.0f);
+        assert(std::isfinite(cell.turbulence) && cell.turbulence >= 0.0f && cell.turbulence <= 1.0f);
+    }
+    // Outflow must leave the buffer, with no wrapped or pinned border wake.
+    profile.currentVelocity = Vec3(std::numeric_limits<float>::max(), 0.0f, 0.0f);
+    wake.Advance(1.0f / 120.0f, profile);
+    for (const CustomOceanWakeSample& cell : wake.GetCells()) {
+        assert(cell.displacement == 0.0f && cell.foam == 0.0f);
+        assert(cell.flatten == 0.0f && cell.turbulence == 0.0f);
+    }
+}
+
+void TestWakeSpreadAndDecayAreConsistentAcrossStepSizes() {
+    const auto evolve = [](int rate) {
+        CustomOceanWakeBuffer wake;
+        wake.Configure(64, 64.0f);
+        CustomOceanWakeSplat splat;
+        splat.radius = 3.0f;
+        splat.foam = 0.70f;
+        wake.AddSplat(splat);
+        CustomOceanProfile profile;
+        for (int i = 0; i < rate; ++i) {
+            wake.Advance(1.0f / static_cast<float>(rate), profile);
+        }
+        return MeasureWakeFoam(wake);
+    };
+    const WakeFoamMoments reference = evolve(120);
+    for (int rate : {30, 60, 240}) {
+        const WakeFoamMoments result = evolve(rate);
+        assert(std::abs(result.mass / reference.mass - 1.0) < 0.0001);
+        assert(std::abs(result.x - reference.x) < 0.001);
+        assert(std::abs(result.z - reference.z) < 0.001);
+        assert(std::abs(result.variance / reference.variance - 1.0) < 0.01);
+    }
+}
+
 void TestWakeRecenterPreservesNearbyState() {
     CustomOceanProfile profile = MakeCustomOceanProfile(CustomOceanPreset::MiamiModerate);
     profile.wakeResolution = 64;
@@ -656,7 +854,9 @@ void TestVfxCommandsFeedWakeBuffer() {
     disturbance.strength = 0.08f;
     wake.AddDisturbance(disturbance);
 
-    const CustomOceanWakeSample sample = wake.Sample(Vec3(1.0f, 0.0f, 1.0f));
+    // Sample within the downstream propeller footprint, not across its
+    // one-sided source boundary.
+    const CustomOceanWakeSample sample = wake.Sample(foam.position + foam.direction);
     assert(sample.foam > 0.02f);
     assert(sample.flatten > 0.04f);
     assert(sample.turbulence > 0.02f);
@@ -879,6 +1079,11 @@ int main() {
     run("TestStillPresetIsFlatAmbientWater", TestStillPresetIsFlatAmbientWater);
     run("TestOffshore47CustomOceanHeadSeaProducesStableWaveLoads", TestOffshore47CustomOceanHeadSeaProducesStableWaveLoads);
     run("TestWakeBufferSplatDecayAndClamp", TestWakeBufferSplatDecayAndClamp);
+    run("TestTrailingWakeDepositsStayDownstreamOfSource", TestTrailingWakeDepositsStayDownstreamOfSource);
+    run("TestPersistentFoamKindsUseTrailingFootprints", TestPersistentFoamKindsUseTrailingFootprints);
+    run("TestWakeAdvanceNoOpForZeroOrInvalidTime", TestWakeAdvanceNoOpForZeroOrInvalidTime);
+    run("TestCurrentTransportsExistingWakeWithoutBoatMotion", TestCurrentTransportsExistingWakeWithoutBoatMotion);
+    run("TestWakeSpreadAndDecayAreConsistentAcrossStepSizes", TestWakeSpreadAndDecayAreConsistentAcrossStepSizes);
     run("TestWakeRecenterPreservesNearbyState", TestWakeRecenterPreservesNearbyState);
     run("TestWakeHullMaskIsCurrentFrameFootprint", TestWakeHullMaskIsCurrentFrameFootprint);
     run("TestSurfaceUsesWakeFlattenWithoutWakeFoamAeration", TestSurfaceUsesWakeFlattenWithoutWakeFoamAeration);

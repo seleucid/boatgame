@@ -13,6 +13,7 @@
 
 #include "BoatPhysics/BoatHullFactory.h"
 #include "BoatPhysics/BoatPresets.h"
+#include "BoatPhysics/BoatVisualContact.h"
 #include "BoatPhysics/BoatWaterVfx.h"
 #include "BoatPhysics/CustomOcean.h"
 #include "BoatPhysics/SimpleBoatSimulator.h"
@@ -53,7 +54,6 @@ bool kRenderIslandVegetation = true;
 constexpr int kMaxGpuOceanComponents = 48;
 constexpr float kPhysicsDt = 1.0f / 120.0f;
 constexpr float kTwoPi = 2.0f * Pi;
-constexpr float kKelvinWakeAngle = 19.47f;
 constexpr float kRouteTileSizeMeters = 4096.0f;
 constexpr float kRouteDeepDepthMeters = 42.0f;
 constexpr float kOceanRenderDomainMeters = 5200.0f;
@@ -73,12 +73,7 @@ struct Vertex {
     float u, v;
 };
 
-struct RenderedHullContact {
-    float aft = 0.0f;
-    float mid = 0.0f;
-    float fore = 0.0f;
-    float total = 0.0f;
-};
+using RenderedHullContact = BoatVisualHullContact;
 
 struct RouteLandSurfaceSample {
     bool valid = false;
@@ -3487,6 +3482,8 @@ BoatWaterVfxProfile MakeCustomOceanBoatWaterVfxProfile() {
     profile.farRange = 440.0f;
     profile.lowLodWakeStartRange = 50.0f;
     profile.maxFoamPatches = 192;
+    profile.gridOwnsWakeFoam = true;
+    profile.runningFoamEmissionHz = 30.0f;
     profile.maxSprayParticles = 448;
     profile.maxRipplePatches = 64;
     profile.maxFrameCommands = 160;
@@ -3534,7 +3531,7 @@ private:
     RenderedHullContact ComputeRenderedHullContact() const;
     void UpdateVfx(float dt);
     void EmitWaveCrestSpray(float dt);
-    void EmitKelvinWakeSplats(float dt);
+    void EmitHullWakeSplats(float dt);
     void Render();
     void BuildOceanVertices();
     bool BuildTerrainMesh();
@@ -3647,6 +3644,7 @@ private:
     CustomOceanSurface ocean_{MakeCustomOceanProfile(CustomOceanPreset::MiamiModerate)};
 
     VisualMesh visualMesh_;
+    BoatVisualContactSampler visualContactSampler_;
     VisualMesh palmMesh_;
     std::vector<Vertex> oceanVertices_;
     std::vector<std::uint32_t> oceanIndices_;
@@ -3680,6 +3678,7 @@ private:
     int fpsFrames_ = 0;
     float fps_ = 0.0f;
     float wakeSplatDistance_ = 0.0f;
+    RenderedHullContact liveHullContact_;
     float liveHullContact01_ = 0.0f;
     float liveHullAftContact01_ = 0.0f;
     float liveHullMidContact01_ = 0.0f;
@@ -3759,6 +3758,26 @@ bool CustomOceanApp::Initialize(HINSTANCE instance) {
     if (!visualMesh_.IsValid()) {
         visualMesh_ = LoadVisualMesh(
             AssetRootPath() / "boats" / "meshy_model" / "boat_visual_lod.bvm");
+    }
+    if (visualMesh_.IsValid()) {
+        std::vector<Vec3> contactPositions;
+        std::vector<std::uint32_t> contactIndices;
+        contactPositions.reserve(visualMesh_.vertices.size());
+        contactIndices.reserve(visualMesh_.triangles.size() * 3);
+        for (const VisualVertex& vertex : visualMesh_.vertices) {
+            contactPositions.push_back(vertex.localPosition);
+        }
+        for (const VisualTriangle& triangle : visualMesh_.triangles) {
+            contactIndices.push_back(triangle.a);
+            contactIndices.push_back(triangle.b);
+            contactIndices.push_back(triangle.c);
+        }
+        // Cache the visible hull's lower envelope once; runtime contact uses
+        // the same asset offset and pitch as BuildBoatVertices().
+        if (!visualContactSampler_.Build(contactPositions, contactIndices)) {
+            lastError_ = "Could not build water-contact sections from the boat visual mesh";
+            return false;
+        }
     }
     if (!CreateBoatVisualResources()) {
         return false;
@@ -5736,70 +5755,11 @@ void CustomOceanApp::ApplyRouteGrounding(float dt) {
 }
 
 RenderedHullContact CustomOceanApp::ComputeRenderedHullContact() const {
-    const RigidBodyState& body = simulator_.GetState();
-    const Vec3 basisRight = NormalizeOr(body.orientation.Rotate(Vec3::Right()), Vec3::Right());
-    const Vec3 basisUp = NormalizeOr(body.orientation.Rotate(Vec3::Up()), Vec3::Up());
-    const Vec3 basisForward = NormalizeOr(body.orientation.Rotate(Vec3::Forward()), Vec3::Forward());
-    const Quat visualPitch =
-        Quat::FromAxisAngle(Vec3::Right(), preset_.visualMeshPitchOffsetRadians);
-    const auto transformVisualPoint = [&](const Vec3& local) {
-        const Vec3 visualLocal = visualPitch.Rotate(local) + preset_.visualMeshLocalOffset;
-        return body.position +
-            basisRight * visualLocal.x +
-            basisUp * visualLocal.y +
-            basisForward * visualLocal.z;
-    };
-
-    const float length = std::max(preset_.hullDimensions.length, 1.0f);
-    const float beam = std::max(preset_.hullDimensions.beam, 0.5f);
-    const float halfBeam = beam * 0.5f;
-    const float keelY =
-        preset_.hullDimensions.transomChineY -
-        std::tan(Radians(preset_.hullDimensions.deadriseDegrees)) * halfBeam;
-
-    const auto probeContact = [&](const Vec3& localProbe) {
-        const Vec3 probe = transformVisualPoint(localProbe);
-        const WaterSample sample = ocean_.Sample(probe);
-        const float visualDepth = sample.height - probe.y;
-        return SmoothStep(-0.045f, 0.18f, visualDepth);
-    };
-    const auto zoneContact = [&](const auto& probes) {
-        float contactSum = 0.0f;
-        float contactMax = 0.0f;
-        for (const Vec3& localProbe : probes) {
-            const float contact = probeContact(localProbe);
-            contactSum += contact;
-            contactMax = std::max(contactMax, contact);
-        }
-        const float meanContact = contactSum / static_cast<float>(probes.size());
-        return Saturate(contactMax * 0.72f + meanContact * 0.48f);
-    };
-
-    const std::array<Vec3, 4> aftProbes = {{
-        Vec3(0.0f, keelY, -length * 0.48f),
-        Vec3(-beam * 0.40f, preset_.hullDimensions.transomChineY, -length * 0.40f),
-        Vec3(beam * 0.40f, preset_.hullDimensions.transomChineY, -length * 0.40f),
-        Vec3(0.0f, keelY, -length * 0.32f),
-    }};
-    const std::array<Vec3, 4> midProbes = {{
-        Vec3(0.0f, keelY, -length * 0.18f),
-        Vec3(0.0f, keelY, length * 0.02f),
-        Vec3(-beam * 0.43f, preset_.hullDimensions.transomChineY + 0.02f, length * 0.05f),
-        Vec3(beam * 0.43f, preset_.hullDimensions.transomChineY + 0.02f, length * 0.05f),
-    }};
-    const std::array<Vec3, 4> foreProbes = {{
-        Vec3(0.0f, keelY + preset_.hullDimensions.bowKeelRise * 0.34f, length * 0.43f),
-        Vec3(0.0f, keelY + preset_.hullDimensions.bowKeelRise * 0.18f, length * 0.28f),
-        Vec3(-beam * 0.30f, preset_.hullDimensions.transomChineY + 0.06f, length * 0.28f),
-        Vec3(beam * 0.30f, preset_.hullDimensions.transomChineY + 0.06f, length * 0.28f),
-    }};
-
-    RenderedHullContact contact;
-    contact.aft = zoneContact(aftProbes);
-    contact.mid = zoneContact(midProbes);
-    contact.fore = zoneContact(foreProbes);
-    contact.total = std::max(contact.aft, std::max(contact.mid, contact.fore));
-    return contact;
+    return visualContactSampler_.Sample(
+        simulator_.GetState(),
+        ocean_,
+        preset_.visualMeshLocalOffset,
+        preset_.visualMeshPitchOffsetRadians);
 }
 
 void CustomOceanApp::FixedStep() {
@@ -5810,14 +5770,15 @@ void CustomOceanApp::FixedStep() {
 
     simulator_.Step(hydro_, input_, kPhysicsDt, ocean_);
     ApplyRouteGrounding(kPhysicsDt);
-    const RenderedHullContact hullContact = ComputeRenderedHullContact();
+    liveHullContact_ = ComputeRenderedHullContact();
+    const RenderedHullContact& hullContact = liveHullContact_;
     liveHullContact01_ = hullContact.total;
     liveHullAftContact01_ = hullContact.aft;
     liveHullMidContact01_ = hullContact.mid;
     liveHullForeContact01_ = hullContact.fore;
     if (!staticWaterlineCalibration_ && !stillWater) {
         UpdateVfx(kPhysicsDt);
-        EmitKelvinWakeSplats(kPhysicsDt);
+        EmitHullWakeSplats(kPhysicsDt);
     } else if (stillWater) {
         wakeSplatDistance_ = 0.0f;
     }
@@ -5838,37 +5799,29 @@ void CustomOceanApp::UpdateVfx(float dt) {
     vfxInput.beam = preset_.hullDimensions.beam;
     vfxInput.visible = true;
     vfxInput.surfaceContext.kind = BoatWaterSurfaceKind::OpenOcean;
+    vfxInput.hullContact.valid = liveHullContact_.valid;
+    vfxInput.hullContact.total = liveHullContact_.total;
+    vfxInput.hullContact.aft = liveHullContact_.aft;
+    vfxInput.hullContact.fore = liveHullContact_.fore;
+    vfxInput.hullContact.port = liveHullContact_.port;
+    vfxInput.hullContact.starboard = liveHullContact_.starboard;
+    vfxInput.hullContact.sternPositionWorld = liveHullContact_.sternPositionWorld;
+    vfxInput.hullContact.bowPositionWorld = liveHullContact_.bowPositionWorld;
+    vfxInput.hullContact.portRootWorld = liveHullContact_.portRootWorld;
+    vfxInput.hullContact.starboardRootWorld = liveHullContact_.starboardRootWorld;
     waterVfx_.Update(vfxInput);
     EmitWaveCrestSpray(dt);
-
-    const bool anyHullSurfaceContact = liveHullContact01_ > 0.12f;
-    const bool aftSurfaceContact = liveHullAftContact01_ > 0.12f;
-    if (!anyHullSurfaceContact) {
-        return;
-    }
 
     const Vec3 forward =
         NormalizeOr(ProjectOnPlane(body.orientation.Rotate(Vec3::Forward()), Vec3::Up()), Vec3::Forward());
     const Vec3 right = NormalizeOr(Cross(Vec3::Up(), forward), Vec3::Right());
-    const float speed = std::max(debug.speedThroughWater, Length(ProjectOnPlane(body.linearVelocity, Vec3::Up())));
+    const float speed = std::max(debug.speedThroughWater, 0.0f);
     const float speedWidthScale = Clamp(0.68f + speed * 0.010f, 0.68f, 1.08f);
     const float speedLengthScale = Clamp(0.78f + speed * 0.015f, 0.78f, 1.36f);
     const float speedFoamScale = Clamp(0.34f + speed * 0.006f, 0.34f, 0.68f);
     const float speedEnergyScale = Clamp(0.72f + speed * 0.050f, 0.72f, 2.65f);
     const float spreadScale = SmoothStep(8.0f, 30.0f, speed) * 0.42f;
-    const auto isAttachedWakeEffect = [](BoatWaterEffectKind kind) {
-        return kind == BoatWaterEffectKind::RunningSurface ||
-            kind == BoatWaterEffectKind::Chine ||
-            kind == BoatWaterEffectKind::WakeArm ||
-            kind == BoatWaterEffectKind::SternWave ||
-            kind == BoatWaterEffectKind::WakeRipple ||
-            kind == BoatWaterEffectKind::Propeller ||
-            kind == BoatWaterEffectKind::Wash;
-    };
     for (const BoatWaterFoamSplat& splat : waterVfx_.GetFoamSplats()) {
-        if (!aftSurfaceContact && isAttachedWakeEffect(splat.kind)) {
-            continue;
-        }
         BoatWaterFoamSplat scaled = splat;
         scaled.radius *= speedWidthScale;
         scaled.stretch *= speedLengthScale;
@@ -5909,9 +5862,6 @@ void CustomOceanApp::UpdateVfx(float dt) {
         ocean_.WakeBuffer().AddFoamSplat(scaled);
     }
     for (const BoatWaterDisturbanceImpulse& impulse : waterVfx_.GetDisturbanceImpulses()) {
-        if (!aftSurfaceContact && isAttachedWakeEffect(impulse.kind)) {
-            continue;
-        }
         BoatWaterDisturbanceImpulse scaled = impulse;
         scaled.radius *= Clamp(0.90f + speed * 0.022f, 0.90f, 1.72f);
         scaled.strength = Clamp(impulse.strength * speedEnergyScale, -1.0f, 1.0f);
@@ -6052,94 +6002,83 @@ void CustomOceanApp::EmitWaveCrestSpray(float dt) {
     }
 }
 
-void CustomOceanApp::EmitKelvinWakeSplats(float dt) {
+void CustomOceanApp::EmitHullWakeSplats(float dt) {
     const RigidBodyState& body = simulator_.GetState();
-    const Vec3 forward =
-        NormalizeOr(ProjectOnPlane(body.orientation.Rotate(Vec3::Forward()), Vec3::Up()), Vec3::Forward());
-    const Vec3 aft = -forward;
-    const float speed = Length(ProjectOnPlane(body.linearVelocity, Vec3::Up()));
-    if (speed < 2.0f) {
-        return;
-    }
-
-    const bool aftSurfaceContact = liveHullAftContact01_ > 0.12f;
-    if (!aftSurfaceContact) {
+    if (!liveHullContact_.valid || liveHullContact_.aft <= 0.01f || dt <= 0.0f) {
         wakeSplatDistance_ = 0.0f;
         return;
     }
 
-    wakeSplatDistance_ += speed * dt;
-    const float spacing = Clamp(1.25f + speed * 0.030f, 1.25f, 2.25f);
-    if (wakeSplatDistance_ < spacing) {
+    const Vec3 stern = liveHullContact_.sternPositionWorld;
+    const WaterSample water = ocean_.Sample(stern);
+    const Vec3 pointVelocity = body.linearVelocity +
+        Cross(body.angularVelocity, stern - body.CenterOfMassWorld());
+    const Vec3 relativeVelocity = ProjectOnPlane(pointVelocity - water.velocity, Vec3::Up());
+    const float speed = Length(relativeVelocity);
+    if (speed < 2.0f) {
+        wakeSplatDistance_ = 0.0f;
         return;
     }
-    wakeSplatDistance_ = 0.0f;
-
+    const Vec3 pathDirection = relativeVelocity / speed;
+    const Vec3 aft = -pathDirection;
+    const Vec3 right = NormalizeOr(Cross(Vec3::Up(), pathDirection), Vec3::Right());
+    const float beam = std::max(preset_.hullDimensions.beam, 0.5f);
+    const float spacing = std::max(
+        ocean_.WakeBuffer().GetCellSizeMeters(), Clamp(0.35f + speed * 0.006f, 0.35f, 0.70f));
     const float speedBlend = SmoothStep(2.0f, 28.0f, speed);
-    const float widthScale = Clamp(0.78f + speed * 0.034f, 0.78f, 2.28f);
-    const float lengthScale = Clamp(0.90f + speed * 0.055f, 0.90f, 2.95f);
-    const float energyScale = Clamp(0.64f + speed * 0.052f, 0.64f, 2.75f);
-    const float foamScale = Clamp(std::exp(std::max(speed - 7.0f, 0.0f) * 0.052f), 0.80f, 3.60f);
-    const float spreadDegrees = 4.5f + speedBlend * 4.0f + Clamp((speed - 14.0f) * 0.26f, 0.0f, 5.0f);
-    const float beam = preset_.hullDimensions.beam;
-    const Vec3 stern = body.position - forward * (preset_.hullDimensions.length * 0.58f);
-    const float jitter = (Random01(rngState_) - 0.5f) * beam * 0.12f;
-    const Vec3 right = NormalizeOr(Cross(Vec3::Up(), forward), Vec3::Right());
+    const float contact = liveHullContact_.aft;
+    const float depositLength = std::max(spacing * 2.0f, beam * 0.65f);
 
-    CustomOceanWakeSplat center;
-    center.position = stern + right * jitter;
-    center.direction = aft;
-    center.radius = Clamp(beam * (0.22f + 0.12f * speedBlend) * widthScale, 0.50f, 2.45f);
-    center.stretch = Clamp((3.6f + speed * 0.11f) * lengthScale, 3.8f, 16.8f);
-    center.displacement = -0.010f * speedBlend * energyScale;
-    center.foam = Saturate((0.060f + 0.125f * speedBlend) * foamScale);
-    center.flatten = Saturate((0.18f + 0.22f * speedBlend) * Clamp(0.75f + speed * 0.025f, 0.75f, 1.65f));
-    center.turbulence = Saturate((0.12f + 0.28f * speedBlend) * energyScale);
-    center.directionalTaper = 0.92f;
-    center.breakup = 0.64f;
-    ocean_.WakeBuffer().AddSplat(center);
+    // Deposit short pieces as the source travels through water. The persistent
+    // world-space buffer builds the trail over time; an instantaneous, centred
+    // ellipse must not paint whitewater under the dry bow or far ahead of it.
+    wakeSplatDistance_ += speed * dt;
+    int deposits = 0;
+    while (wakeSplatDistance_ >= spacing && deposits < 8) {
+        wakeSplatDistance_ -= spacing;
+        ++deposits;
+        const Vec3 source = stern + aft * wakeSplatDistance_;
 
-    for (float sign : {-1.0f, 1.0f}) {
-        CustomOceanWakeSplat shoulder;
-        shoulder.position = stern + right * (sign * beam * (0.24f + 0.10f * speedBlend) * widthScale);
-        shoulder.direction = RotateHorizontal(aft, sign * Radians(spreadDegrees));
-        shoulder.radius = Clamp(beam * (0.16f + 0.08f * speedBlend) * widthScale, 0.36f, 1.75f);
-        shoulder.stretch = Clamp((3.2f + speed * 0.10f) * lengthScale, 3.4f, 14.6f);
-        shoulder.displacement = (0.004f + 0.009f * speedBlend) * energyScale;
-        shoulder.foam = Saturate((0.052f + 0.105f * speedBlend) * foamScale);
-        shoulder.flatten = Saturate((0.06f + 0.08f * speedBlend) * energyScale);
-        shoulder.turbulence = Saturate((0.07f + 0.15f * speedBlend) * energyScale);
-        shoulder.directionalTaper = 0.88f;
-        shoulder.breakup = 0.58f;
-        shoulder.foamEdgeBias = 0.34f;
-        ocean_.WakeBuffer().AddSplat(shoulder);
-    }
+        CustomOceanWakeSplat center;
+        center.position = source;
+        center.direction = aft;
+        center.radius = std::max(ocean_.WakeBuffer().GetCellSizeMeters(), Clamp(beam * 0.20f, 0.35f, 0.90f));
+        center.stretch = depositLength / center.radius;
+        center.displacement = -0.012f * speedBlend * contact;
+        center.foam = 0.050f * speedBlend * contact;
+        center.flatten = 0.18f * speedBlend * contact;
+        center.turbulence = 0.22f * speedBlend * contact;
+        center.breakup = 0.64f;
+        center.trailingOnly = true;
+        ocean_.WakeBuffer().AddSplat(center);
 
-    const float kelvin = Radians(kKelvinWakeAngle + speedBlend * 3.8f + Clamp((speed - 16.0f) * 0.18f, 0.0f, 4.0f));
-    for (float sign : {-1.0f, 1.0f}) {
-        CustomOceanWakeSplat arm;
-        arm.position = stern - forward * (0.8f + Random01(rngState_) * 1.2f);
-        arm.direction = RotateHorizontal(aft, sign * kelvin);
-        arm.radius = Clamp((0.44f + speed * 0.013f) * widthScale, 0.44f, 1.95f);
-        arm.stretch = Clamp((5.8f + speed * 0.18f) * lengthScale, 5.8f, 24.0f);
-        arm.displacement = (0.014f + 0.022f * speedBlend) * energyScale;
-        arm.foam = Saturate((0.020f + 0.052f * speedBlend) * foamScale);
-        arm.flatten = Saturate((0.012f + 0.024f * speedBlend) * energyScale);
-        arm.turbulence = Saturate((0.018f + 0.038f * speedBlend) * energyScale);
-        arm.directionalTaper = 0.80f;
-        arm.breakup = 0.46f;
-        arm.foamEdgeBias = 0.72f;
-        ocean_.WakeBuffer().AddSplat(arm);
+        for (float side : {-1.0f, 1.0f}) {
+            const float sideContact = side < 0.0f ? liveHullContact_.port : liveHullContact_.starboard;
+            if (sideContact <= 0.01f) {
+                continue;
+            }
+            const Vec3 root = side < 0.0f
+                ? liveHullContact_.portRootWorld : liveHullContact_.starboardRootWorld;
+            const float lateral = Dot(root - stern, right);
+            CustomOceanWakeSplat shoulder;
+            shoulder.position = source + right * lateral;
+            shoulder.direction = NormalizeOr(aft + right * (side * 0.20f), aft);
+            shoulder.radius = std::max({ocean_.WakeBuffer().GetCellSizeMeters(), spacing * 0.65f, beam * 0.10f});
+            shoulder.stretch = depositLength * 0.80f / shoulder.radius;
+            shoulder.displacement = 0.008f * speedBlend * sideContact;
+            shoulder.foam = 0.035f * speedBlend * sideContact;
+            shoulder.flatten = 0.045f * speedBlend * sideContact;
+            shoulder.turbulence = 0.12f * speedBlend * sideContact;
+            shoulder.breakup = 0.58f;
+            shoulder.foamEdgeBias = 0.34f;
+            shoulder.trailingOnly = true;
+            ocean_.WakeBuffer().AddSplat(shoulder);
+        }
     }
 }
 
 void CustomOceanApp::Update(float dt) {
     const float speed = Length(ProjectOnPlane(simulator_.GetState().linearVelocity, Vec3::Up()));
-    const RenderedHullContact hullContact = ComputeRenderedHullContact();
-    liveHullContact01_ = hullContact.total;
-    liveHullAftContact01_ = hullContact.aft;
-    liveHullMidContact01_ = hullContact.mid;
-    liveHullForeContact01_ = hullContact.fore;
     if (staticWaterlineCalibration_) {
         input_.throttle = 0.0f;
         input_.steering = 0.0f;
@@ -6155,10 +6094,9 @@ void CustomOceanApp::Update(float dt) {
         manualTrimOffset_ = Clamp(manualTrimOffset_, -0.22f, 0.22f);
         const float scheduledTrim =
             Clamp(0.035f + 0.095f * SmoothStep(8.0f, 32.0f, speed) + manualTrimOffset_, -0.22f, 0.42f);
-        const float trimOutAuthority = SmoothStep(0.10f, 0.46f, liveHullAftContact01_);
-        input_.trim = scheduledTrim > 0.0f
-            ? scheduledTrim * trimOutAuthority
-            : scheduledTrim;
+        // Match BoatHandlingBenchmark: drive trim is a control input, not a
+        // function of the visual mesh's current wet contact estimate.
+        input_.trim = scheduledTrim;
         const float planingRelief =
             SmoothStep(0.75f, 1.20f, hydro_.GetLastDebugState().lengthFroude);
         input_.trimTabs = 0.16f * (1.0f - planingRelief);
@@ -6825,33 +6763,15 @@ void CustomOceanApp::BuildSprayVertices() {
             ripple.position.x * 0.23f + ripple.position.z * 0.47f + ripple.rotationRadians);
     };
 
-    const bool attachedWakeContact = liveHullAftContact01_ > 0.12f;
-    const auto isAttachedSurfaceEffect = [](BoatWaterEffectKind kind) {
-        return kind == BoatWaterEffectKind::RunningSurface ||
-            kind == BoatWaterEffectKind::Chine ||
-            kind == BoatWaterEffectKind::WakeArm ||
-            kind == BoatWaterEffectKind::SternWave ||
-            kind == BoatWaterEffectKind::WakeRipple ||
-            kind == BoatWaterEffectKind::Propeller ||
-            kind == BoatWaterEffectKind::Wash;
-    };
-
+    // Contact gates births in BoatWaterVfxSystem. Already deposited foam and
+    // ripples stay visible during takeoff, coast, turns, and later re-entry.
     for (const BoatFoamPatch& patch : waterVfx_.GetFoamPatches()) {
-        if (!attachedWakeContact && isAttachedSurfaceEffect(patch.kind)) {
-            continue;
-        }
         addFoamPatchVisual(patch);
     }
     for (const BoatWaterFoamSplat& splat : waterVfx_.GetFoamSplats()) {
-        if (!attachedWakeContact && isAttachedSurfaceEffect(splat.kind)) {
-            continue;
-        }
         addFoamSplatCommandVisual(splat);
     }
     for (const BoatRipplePatch& ripple : waterVfx_.GetRipplePatches()) {
-        if (!attachedWakeContact && isAttachedSurfaceEffect(ripple.kind)) {
-            continue;
-        }
         addRipplePatchVisual(ripple);
     }
 
@@ -6864,8 +6784,13 @@ void CustomOceanApp::BuildSprayVertices() {
         }
 
         const float age01 = Clamp(particle.age / particle.lifetime, 0.0f, 1.0f);
+        const bool contactSpray = particle.kind == BoatWaterEffectKind::RunningSurface ||
+            particle.kind == BoatWaterEffectKind::Chine;
+        // The dense sheet must be visible at its launch root. A long lifetime-
+        // relative fade-in moves the first visible spray metres behind it.
+        const float birthFade = contactSpray ? 1.0f : SmoothStep(0.0f, 0.14f, age01);
         const float fade =
-            SmoothStep(0.0f, 0.14f, age01) *
+            birthFade *
             (1.0f - SmoothStep(0.62f, 1.0f, age01));
         const float alpha = Saturate(particle.intensity * fade * 0.92f);
         if (alpha <= 0.01f) {
